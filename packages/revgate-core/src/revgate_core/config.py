@@ -1,0 +1,85 @@
+"""应用配置：config.yaml + 环境变量覆盖。"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field
+
+
+class ServerConfig(BaseModel):
+    host: str = "127.0.0.1"
+    # 生产环境放在反代后面时保持 127.0.0.1，由 Nginx/Caddy 转发
+    port: int = 3000
+
+
+class AdminConfig(BaseModel):
+    # 管理台密码 / 管理 API 的 X-Admin-Token，生产环境务必改掉默认值
+    token: str = "12345678"
+
+
+class DatabaseConfig(BaseModel):
+    url: str = "sqlite+aiosqlite:///./data/revgate.db"
+
+
+class WatchdogConfig(BaseModel):
+    enabled: bool = True
+    interval: int = 1800  # 巡检周期（秒）
+    timeout: int = 300    # 单渠道单次 test() 超时（秒）
+    fail_limit: int = 3   # 连续失败几次后自动摘除该渠道
+
+
+class LoggingConfig(BaseModel):
+    level: str = "INFO"
+
+
+class AppConfig(BaseModel):
+    server: ServerConfig = Field(default_factory=ServerConfig)
+    admin: AdminConfig = Field(default_factory=AdminConfig)
+    database: DatabaseConfig = Field(default_factory=DatabaseConfig)
+    watchdog: WatchdogConfig = Field(default_factory=WatchdogConfig)
+    logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    # 需要额外导入的插件模块（dotted path），模块内用 @register_adapter 注册适配器
+    plugins: list[str] = Field(default_factory=list)
+    # 每个适配器类型的全局默认配置；渠道自己的 config 优先级更高
+    adapters: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+    def adapter_defaults(self, type_name: str) -> dict[str, Any]:
+        return dict(self.adapters.get(type_name, {}))
+
+
+def _apply_env_overrides(cfg: AppConfig) -> AppConfig:
+    """允许用环境变量覆盖少量关键项，方便 Docker 部署。"""
+    if v := os.environ.get("REVGATE_HOST"):
+        cfg.server.host = v
+    if v := os.environ.get("REVGATE_PORT"):
+        cfg.server.port = int(v)
+    if v := os.environ.get("REVGATE_ADMIN_TOKEN"):
+        cfg.admin.token = v
+    if v := os.environ.get("REVGATE_DATABASE_URL"):
+        cfg.database.url = v
+    return cfg
+
+
+def load_config(path: str | os.PathLike[str] | None = None) -> AppConfig:
+    """读取配置文件；文件不存在时用默认值。"""
+    cfg = AppConfig()
+    if path is not None:
+        p = Path(path)
+        if p.exists():
+            data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+            cfg = AppConfig.model_validate(data)
+    return _apply_env_overrides(cfg)
+
+
+def ensure_data_dir(db_url: str) -> None:
+    """sqlite 的相对路径目录不存在时先建好，否则启动会报 unable to open database file。"""
+    if not db_url.startswith("sqlite"):
+        return
+    # 形如 sqlite+aiosqlite:///./data/revgate.db
+    raw = db_url.split("///", 1)[-1]
+    if raw in ("", ":memory:"):
+        return
+    Path(raw).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)

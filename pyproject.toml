@@ -1,0 +1,40 @@
+[project]
+name = "revgate-workspace"
+version = "0.1.0"
+description = "RevGate — 自研 LLM 逆向网关 monorepo（uv workspace 根）"
+requires-python = ">=3.11"
+# 根是 virtual 项目：把全部 member 列为依赖，`uv sync` 一次装齐整个 workspace
+dependencies = [
+    "revgate-core",
+    "revgate-adapters",
+    "revgate-server",
+]
+
+[tool.uv.sources]
+revgate-core = { workspace = true }
+revgate-adapters = { workspace = true }
+revgate-server = { workspace = true }
+
+[tool.uv.workspace]
+members = ["packages/*", "apps/*"]
+
+[tool.uv]
+package = false
+default-groups = ["dev"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "httpx>=0.27",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = [
+    "packages/revgate-core/src",
+    "packages/revgate-adapters/src",
+    "apps/revgate-server/src",
+]

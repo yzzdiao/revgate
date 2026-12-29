@@ -1,0 +1,270 @@
+"""管理 API：/admin/api/*，用 X-Admin-Token（或 Authorization: Bearer）鉴权。"""
+from __future__ import annotations
+
+import json
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from sqlalchemy import delete, func, select
+
+from revgate_core import (
+    ApiKey,
+    Channel,
+    RequestLog,
+    get_adapter_class,
+    hash_key,
+    list_adapters,
+    mask_key,
+    new_api_key,
+    safe_equals,
+)
+
+from .schemas import ChannelCreate, ChannelUpdate, KeyCreate, KeyUpdate
+
+router = APIRouter(prefix="/admin/api")
+
+
+def require_admin(request: Request) -> None:
+    cfg = request.app.state.config
+    token = request.headers.get("X-Admin-Token") or ""
+    if not token:
+        auth = request.headers.get("Authorization") or ""
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+    if not token or not safe_equals(token, cfg.admin.token):
+        raise HTTPException(status_code=401, detail="invalid admin token")
+
+
+def _iso(dt):
+    return dt.isoformat() if dt else None
+
+
+def channel_out(c: Channel) -> dict:
+    return {
+        "id": c.id,
+        "name": c.name,
+        "type": c.type,
+        "config": json.loads(c.config or "{}"),
+        "models": json.loads(c.models or "[]"),
+        "enabled": c.enabled,
+        "healthy": c.healthy,
+        "priority": c.priority,
+        "fail_count": c.fail_count,
+        "last_test_at": _iso(c.last_test_at),
+        "last_error": c.last_error,
+        "created_at": _iso(c.created_at),
+    }
+
+
+def key_out(k: ApiKey) -> dict:
+    return {
+        "id": k.id,
+        "name": k.name,
+        "key_preview": k.key_preview,
+        "enabled": k.enabled,
+        "request_count": k.request_count,
+        "last_used_at": _iso(k.last_used_at),
+        "created_at": _iso(k.created_at),
+    }
+
+
+# ---------------------------------------------------------------- 鉴权检查
+@router.post("/auth/check", dependencies=[Depends(require_admin)])
+async def auth_check() -> dict:
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- 适配器
+@router.get("/adapters", dependencies=[Depends(require_admin)])
+async def adapters() -> dict:
+    return {"items": list_adapters()}
+
+
+# ---------------------------------------------------------------- 渠道
+@router.get("/channels", dependencies=[Depends(require_admin)])
+async def list_channels(request: Request) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        rows = (await s.execute(select(Channel).order_by(Channel.priority, Channel.id))).scalars().all()
+    return {"items": [channel_out(c) for c in rows]}
+
+
+@router.post("/channels", dependencies=[Depends(require_admin)])
+async def create_channel(request: Request, body: ChannelCreate) -> dict:
+    try:
+        cls = get_adapter_class(body.type)
+    except KeyError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    models = body.models
+    if models is None:
+        # 未显式给模型列表时，按适配器默认值（含全局默认配置）推导
+        cfg = request.app.state.config.adapter_defaults(body.type)
+        cfg.update(body.config)
+        models = cls(cfg).supported_models() or []
+
+    db = request.app.state.db
+    async with db.session() as s:
+        exists = (await s.execute(select(Channel).where(Channel.name == body.name))).scalar_one_or_none()
+        if exists is not None:
+            raise HTTPException(status_code=400, detail=f"渠道名已存在: {body.name}")
+        ch = Channel(
+            name=body.name,
+            type=body.type,
+            config=json.dumps(body.config, ensure_ascii=False),
+            models=json.dumps(models, ensure_ascii=False),
+            priority=body.priority,
+            enabled=body.enabled,
+            healthy=True,
+        )
+        s.add(ch)
+        await s.commit()
+        await s.refresh(ch)
+        return channel_out(ch)
+
+
+@router.patch("/channels/{channel_id}", dependencies=[Depends(require_admin)])
+async def update_channel(request: Request, channel_id: int, body: ChannelUpdate) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        ch = await s.get(Channel, channel_id)
+        if ch is None:
+            raise HTTPException(status_code=404, detail="channel not found")
+        if body.name is not None:
+            ch.name = body.name
+        if body.config is not None:
+            ch.config = json.dumps(body.config, ensure_ascii=False)
+        if body.models is not None:
+            ch.models = json.dumps(body.models, ensure_ascii=False)
+        if body.priority is not None:
+            ch.priority = body.priority
+        if body.enabled is not None:
+            ch.enabled = body.enabled
+            if body.enabled:
+                # 重新启用时把健康状态一起复位，允许管理员手动救回被自动摘除的渠道
+                ch.healthy = True
+                ch.fail_count = 0
+                ch.last_error = None
+        await s.commit()
+        await s.refresh(ch)
+        return channel_out(ch)
+
+
+@router.delete("/channels/{channel_id}", dependencies=[Depends(require_admin)])
+async def delete_channel(request: Request, channel_id: int) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        ch = await s.get(Channel, channel_id)
+        if ch is None:
+            raise HTTPException(status_code=404, detail="channel not found")
+        await s.delete(ch)
+        await s.commit()
+    return {"ok": True}
+
+
+@router.post("/channels/{channel_id}/test", dependencies=[Depends(require_admin)])
+async def test_channel(request: Request, channel_id: int) -> dict:
+    ok, message = await request.app.state.watchdog.check_channel(channel_id)
+    return {"ok": ok, "message": message}
+
+
+# ---------------------------------------------------------------- API Key
+@router.get("/keys", dependencies=[Depends(require_admin)])
+async def list_keys(request: Request) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        rows = (await s.execute(select(ApiKey).order_by(ApiKey.id.desc()))).scalars().all()
+    return {"items": [key_out(k) for k in rows]}
+
+
+@router.post("/keys", dependencies=[Depends(require_admin)])
+async def create_key(request: Request, body: KeyCreate) -> dict:
+    raw = new_api_key()
+    db = request.app.state.db
+    async with db.session() as s:
+        k = ApiKey(name=body.name, key_hash=hash_key(raw), key_preview=mask_key(raw))
+        s.add(k)
+        await s.commit()
+        await s.refresh(k)
+        out = key_out(k)
+    out["key"] = raw  # 只在创建时返回一次明文
+    return out
+
+
+@router.patch("/keys/{key_id}", dependencies=[Depends(require_admin)])
+async def update_key(request: Request, key_id: int, body: KeyUpdate) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        k = await s.get(ApiKey, key_id)
+        if k is None:
+            raise HTTPException(status_code=404, detail="key not found")
+        if body.name is not None:
+            k.name = body.name
+        if body.enabled is not None:
+            k.enabled = body.enabled
+        await s.commit()
+        await s.refresh(k)
+        return key_out(k)
+
+
+@router.delete("/keys/{key_id}", dependencies=[Depends(require_admin)])
+async def delete_key(request: Request, key_id: int) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        k = await s.get(ApiKey, key_id)
+        if k is None:
+            raise HTTPException(status_code=404, detail="key not found")
+        await s.delete(k)
+        await s.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- 日志 & 概览
+@router.get("/logs", dependencies=[Depends(require_admin)])
+async def list_logs(
+    request: Request,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        rows = (
+            await s.execute(
+                select(RequestLog).order_by(RequestLog.id.desc()).limit(limit).offset(offset)
+            )
+        ).scalars().all()
+        total = (await s.execute(select(func.count(RequestLog.id)))).scalar_one()
+    items = [
+        {
+            "id": r.id,
+            "created_at": _iso(r.created_at),
+            "key_name": r.key_name,
+            "channel_name": r.channel_name,
+            "model": r.model,
+            "stream": r.stream,
+            "status": r.status,
+            "latency_ms": r.latency_ms,
+            "error": r.error,
+        }
+        for r in rows
+    ]
+    return {"items": items, "total": total}
+
+
+@router.get("/overview", dependencies=[Depends(require_admin)])
+async def overview(request: Request) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        channels = (await s.execute(select(Channel))).scalars().all()
+        key_count = (await s.execute(select(func.count(ApiKey.id)))).scalar_one()
+        log_count = (await s.execute(select(func.count(RequestLog.id)))).scalar_one()
+        err_count = (
+            await s.execute(select(func.count(RequestLog.id)).where(RequestLog.status == "error"))
+        ).scalar_one()
+    return {
+        "channels_total": len(channels),
+        "channels_enabled": sum(1 for c in channels if c.enabled),
+        "channels_healthy": sum(1 for c in channels if c.enabled and c.healthy),
+        "keys_total": key_count,
+        "requests_total": log_count,
+        "requests_error": err_count,
+    }

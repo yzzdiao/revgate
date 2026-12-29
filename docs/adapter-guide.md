@@ -1,0 +1,81 @@
+# 适配器开发指南
+
+适配器是 RevGate 里唯一需要按上游改动的部分，本文是写「逆向/网页会话型」适配器前的必读清单。
+
+## 1. 接口合同
+
+```python
+from revgate_core import Adapter, AdapterError, ChatRequest, Delta, register_adapter
+
+@register_adapter
+class MyAdapter(Adapter):
+    type_name = "my-site"                 # 唯一类型名，管理台下拉与 channel.type 用它
+    description = "一句话说明"            # 管理台展示
+    config_template = {"base_url": "...", "token": "...", "models": ["my-model"]}
+
+    def supported_models(self) -> list[str]:        # 可选覆盖
+        return list(self.config.get("models") or ["my-model"])
+
+    async def test(self) -> tuple[bool, str]:       # 心跳/手动测试，禁止抛异常
+        ...
+
+    async def chat(self, req: ChatRequest):         # 必须是 async generator
+        yield Delta(content="...")
+        ...
+        yield Delta(finish_reason="stop", usage={...})
+```
+
+要点：
+
+- `chat` 必须是**异步生成器**（函数体里有 `yield`）；失败直接 `raise AdapterError("原因")`，服务层会捕获、记状态、触发失败切换。
+- `Delta` 字段：`content`（正文片段）、`reasoning`（思考过程，会映射为 `reasoning_content`）、`finish_reason`、`usage`、`model`。没有内容可 yield 时不要 yield 空 Delta。
+- 适配器是**每次请求新建实例**的（`build_adapter`），无状态；需要复用连接池时可做实例级 client，但不要在实例上存会话状态。
+- `test()` 返回 `(False, msg)` 而不是抛异常——抛异常也会被 watchdog 兜住，但自己返回更可控、错误信息更干净。
+- 配置来源：`config.yaml.adapters[type]`（全局默认）被 `channel.config`（渠道级）覆盖后传入 `__init__(self, config)`。
+
+## 2. 写一个网页会话型逆向适配器的步骤
+
+1. 抓包确定三件事：鉴权头/ Cookie、请求体字段、响应格式（SSE 还是整包 JSON）
+2. 复制 `packages/revgate-adapters/src/revgate_adapters/web_session.py` 到你的插件目录（如 `my_adapters/my_site.py`）
+3. 改 `config_template` / `_build_payload` / `_extract_delta` / `test()`
+4. 在 `config.yaml` 的 `plugins` 里加 `my_adapters.my_site`（模块导入即注册）
+5. 管理台新增渠道选 `my-site`，点「测试」通过后发一次真实请求
+
+## 3. 逆向适配器的坑（按经验从高频到低频）
+
+- **心跳别打聊天接口**：用用户信息/会话列表之类的轻量 GET 做 `test()`，否则每次巡检烧额度、还容易触发风控。
+- **风控与指纹**：固定 `User-Agent`、必要时带全浏览器头；不要高频并发重试同一个账号。渠道按账号拆（一账号一渠道，同 priority 轮询），被风控时只挂一个渠道。
+- **流式分帧不稳定**：上游可能把一段文字拆成多个字段（`delta.content` / `delta.reasoning_content` / 自定义字段），用抓包对照 `_extract_delta` 兜底分支。
+- **会话/对话 ID**：多轮场景部分站点要求带 `conversation_id`/`parent_message_id`，无状态网关拿不到历史上下文——要么用上游新建会话（忽略 ID），要么在 adapter 内部按 messages 哈希做短期缓存（注意内存上限）。
+- **中途失败不可切换**：首个 Delta 吐出去之后没法无感换渠道（这是所有网关的共性）。如果上游容易「开头成功、中途 429」，考虑在服务层加首 token 超时或缓冲半句再发（当前 v0.1 未实现，属 v0.2 候选）。
+- **超时**：`test()` 的 timeout 由 `watchdog.timeout` 兜底；`chat` 里 httpx 超时建议 120~180s，SSE 读使用 `client.stream` 逐行读。
+- **错误要带上原文**：`AdapterError(f"HTTP {status}: {body[:300]}")`，日志表 `last_error` 只存前 2000 字，够排查。
+
+## 4. 最小测试写法（不访问外网）
+
+用 `httpx.MockTransport` 注入到 `config["_transport"]`：
+
+```python
+import httpx
+from revgate_adapters.openai_compat import OpenAICompatAdapter
+
+def handler(request):
+    return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                          content=b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n')
+
+adapter = OpenAICompatAdapter({"base_url": "https://up.test/v1", "api_key": "k",
+                               "_transport": httpx.MockTransport(handler)})
+deltas = [d async for d in adapter.chat(ChatRequest(model="m", messages=[{"role": "user", "content": "x"}]))]
+assert "".join(d.content or "" for d in deltas) == "hi"
+```
+
+自己的适配器也照此写测试：一条成功流、一条 HTTP 报错、一条 `test()` 探活。
+
+## 5. 内置适配器速查
+
+| type | 用途 | 关键配置 |
+|---|---|---|
+| `openai-compat` | 任意 OpenAI 兼容上游（正规渠道） | `base_url`, `api_key`, `models`, `timeout` |
+| `web-session` | 网页会话型逆向模板（改造成具体站点） | `base_url`, `path`, `token`, `headers`, `models` |
+| `mock-echo` | 本地回显，联调/测试 | `models`, `prefix` |
+| `my-relay` | `examples/custom_relay.py` 示例插件 | `base_url`, `api_key`, `extra_headers`, `models` |

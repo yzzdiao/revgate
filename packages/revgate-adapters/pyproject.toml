@@ -1,0 +1,19 @@
+[project]
+name = "revgate-adapters"
+version = "0.1.0"
+description = "RevGate 内置适配器：OpenAI 兼容直通、本地回显、网页会话型模板"
+requires-python = ">=3.11"
+dependencies = [
+    "revgate-core",
+    "httpx>=0.27",
+]
+
+[tool.uv.sources]
+revgate-core = { workspace = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/revgate_adapters"]

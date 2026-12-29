@@ -1,0 +1,15 @@
+services:
+  revgate:
+    build: .
+    image: revgate:latest
+    container_name: revgate
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"   # 只绑本机，由反代对外
+    environment:
+      # 生产环境务必改掉；也可以用 .env 文件注到宿主机
+      REVGATE_ADMIN_TOKEN: ${REVGATE_ADMIN_TOKEN:-change-me-please}
+      REVGATE_DATABASE_URL: sqlite+aiosqlite:////app/data/revgate.db
+    volumes:
+      - ./data:/app/data
+      - ./config.yaml:/app/config.yaml:ro

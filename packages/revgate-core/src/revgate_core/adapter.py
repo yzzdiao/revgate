@@ -1,0 +1,145 @@
+"""适配器协议与注册表。
+
+新写一个适配器只需要：
+1. 继承 Adapter，设置 type_name / description / config_template
+2. 实现 test() 与 chat()
+3. 用 @register_adapter 注册（或者在 config.yaml 的 plugins 里用 dotted path 导入模块）
+"""
+from __future__ import annotations
+
+import importlib
+from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from typing import Any, ClassVar
+
+
+class AdapterError(Exception):
+    """适配器内部错误：上游异常、鉴权失败、响应解析失败等，均可统一抛出它。"""
+
+
+@dataclass
+class ChatRequest:
+    """统一的内部请求模型（与 OpenAI chat.completions 对齐的一小部分字段）。"""
+
+    model: str
+    messages: list[dict[str, Any]]
+    stream: bool = False
+    temperature: float | None = None
+    max_tokens: int | None = None
+    # 其他未消费的 OpenAI 字段原样透传给适配器
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    _KNOWN = ("model", "messages", "stream", "temperature", "max_tokens")
+
+    @classmethod
+    def from_openai_payload(cls, payload: dict[str, Any]) -> "ChatRequest":
+        extra = {k: v for k, v in payload.items() if k not in cls._KNOWN}
+        return cls(
+            model=payload.get("model", ""),
+            messages=payload.get("messages") or [],
+            stream=bool(payload.get("stream", False)),
+            temperature=payload.get("temperature"),
+            max_tokens=payload.get("max_tokens"),
+            extra=extra,
+        )
+
+    def to_openai_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"model": self.model, "messages": self.messages}
+        if self.stream:
+            payload["stream"] = True
+            # 让上游在流末尾带 usage（多数 OpenAI 兼容服务支持，不支持时会被忽略）
+            payload.setdefault("stream_options", {"include_usage": True})
+        if self.temperature is not None:
+            payload["temperature"] = self.temperature
+        if self.max_tokens is not None:
+            payload["max_tokens"] = self.max_tokens
+        payload.update(self.extra)
+        return payload
+
+
+@dataclass
+class Delta:
+    """适配器吐出的统一增量；非流式响应由上层把多个 Delta 拼成一个完整响应。"""
+
+    content: str | None = None
+    reasoning: str | None = None
+    finish_reason: str | None = None
+    usage: dict[str, int] | None = None
+    model: str | None = None
+
+
+class Adapter(ABC):
+    type_name: ClassVar[str] = ""
+    description: ClassVar[str] = ""
+    # 给管理台渲染的示例配置
+    config_template: ClassVar[dict[str, Any]] = {}
+
+    def __init__(self, config: dict[str, Any]):
+        self.config = config
+
+    # ---- 元信息 ----
+    def supported_models(self) -> list[str]:
+        return list(self.config.get("models") or [])
+
+    def supports_model(self, model: str) -> bool:
+        return model in self.supported_models()
+
+    @classmethod
+    def config_hint(cls) -> str:
+        return " / ".join(f"{k}" for k in cls.config_template) or "无配置项"
+
+    # ---- 能力接口 ----
+    @abstractmethod
+    async def test(self) -> tuple[bool, str]:
+        """心跳/手动检测：返回 (是否可用, 描述)。不要抛异常，失败也返回 (False, 原因)。"""
+
+    @abstractmethod
+    def chat(self, req: ChatRequest) -> AsyncIterator[Delta]:
+        """核心：按增量吐出 Delta。失败时直接 raise AdapterError。"""
+        raise NotImplementedError
+
+
+# ---------------------------------------------------------------------------
+# 注册表
+# ---------------------------------------------------------------------------
+
+_REGISTRY: dict[str, type[Adapter]] = {}
+
+
+def register_adapter(cls: type[Adapter]) -> type[Adapter]:
+    """类装饰器：把适配器登记到全局注册表。"""
+    name = cls.type_name
+    if not name:
+        raise ValueError(f"{cls.__name__} 没有设置 type_name")
+    if name in _REGISTRY and _REGISTRY[name] is not cls:
+        raise ValueError(f"适配器类型重复注册: {name}")
+    _REGISTRY[name] = cls
+    return cls
+
+
+def get_adapter_class(type_name: str) -> type[Adapter]:
+    if type_name not in _REGISTRY:
+        raise KeyError(f"未知适配器类型: {type_name}，可选: {sorted(_REGISTRY)}")
+    return _REGISTRY[type_name]
+
+
+def list_adapters() -> list[dict[str, Any]]:
+    return [
+        {
+            "type": name,
+            "description": cls.description,
+            "config_template": cls.config_template,
+            "config_hint": cls.config_hint(),
+        }
+        for name, cls in sorted(_REGISTRY.items())
+    ]
+
+
+def load_plugins(module_paths: list[str]) -> None:
+    """按 dotted path 导入插件模块，导入过程即完成 @register_adapter 注册。"""
+    for path in module_paths:
+        try:
+            importlib.import_module(path)
+        except Exception as e:  # 插件坏了不影响主服务启动，但要明确打日志
+            raise RuntimeError(f"加载插件 {path} 失败: {e}") from e
