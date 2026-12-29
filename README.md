@@ -1,51 +1,54 @@
 # RevGate
 
-自研的 LLM 网关（OpenAI 兼容入口 + 可插拔适配器）：把多个上游（OpenAI 兼容服务、网页会话型逆向接口……）统一成标准 `OpenAI /v1/chat/completions`，自带渠道管理、API Key、失败切换、心跳巡检、请求日志和管理台。
+自研的 LLM 网关（OpenAI + Anthropic 双协议入口 + 可插拔适配器）：把多个上游（OpenAI 兼容服务、网页会话型逆向接口……）统一成标准 `/v1/chat/completions` 与 `/v1/messages`，自带渠道管理、API Key 配额与限速、响应缓存、失败切换、心跳巡检、用量统计和管理台。
 
 - 定位上对标 [RockChinQ/free-one-api](https://github.com/RockChinQ/free-one-api)，但是 **clean-room 重写**，不复制其任何代码：free-one-api 是 AGPL-3.0（对外提供服务即触发传染），本项目用 MIT，方便你长期迭代、闭源、商用。
-- 技术栈：Python 3.12 + FastAPI + SQLAlchemy 2（async sqlite）+ uv workspace + pytest。
-- 当前版本 v0.1.0，25 个测试全绿，已用真实进程冒烟验证过非流式/流式链路。
+- 技术栈：Python 3.12 + FastAPI + SQLAlchemy 2（async）+ Alembic + uv workspace + pytest。
+- 当前版本 **v0.2.0**，44 个测试全绿，已用真实进程冒烟验证过 OpenAI / Anthropic 双协议的流式与非流式链路。
 
 ## 和 free-one-api 的差异
 
-| 能力 | free-one-api | RevGate v0.1 |
+| 能力 | free-one-api | RevGate v0.2 |
 |---|---|---|
 | 许可证 | AGPL-3.0 | **MIT**（可闭源商用） |
 | Web 框架 | Quart | FastAPI |
-| 适配器扩展 | 直接改源码 | `@register_adapter` + `plugins:` dotted path，第三方包即可加适配器 |
-| 失败切换 | 只有心跳自动禁用 | **请求热路径失败自动切换下一个候选渠道** + 心跳巡检双保险 |
-| 负载均衡 | 有 | 同优先级 round-robin，priority 分层主备 |
-| 存储 | 单文件 sqlite | SQLAlchemy 2 async，换 Postgres 只改 `database.url` |
-| 管理台 | Vue 前端需构建 | 单文件原生 HTML，无需构建，由 `/admin` 直接托管 |
-| 流式协议 | OpenAI SSE | OpenAI SSE；同时兼容 Anthropic `x-api-key` 鉴权头 |
-| 管理鉴权 | 口令 md5 | `X-Admin-Token` 常量时间比较 + 可环境变量注入 |
+| 适配器扩展 | 直接改源码 | `@register_adapter` + `plugins:` dotted path；**支持热重载，不重启进程** |
+| 失败切换 | 只有心跳自动禁用 | **热路径失败自动切下一候选** + **首 token 超时切换** + 心跳巡检，三保险 |
+| 负载均衡 | 有 | 优先级分层 + **同层平滑加权轮询（weight）** |
+| 渠道并发保护 | 无 | **max_concurrency**，忙时自动跳过该候选 |
+| 协议 | OpenAI SSE | OpenAI `/v1/chat/completions` + **Anthropic `/v1/messages`**（流式/非流式） |
+| 额度与限速 | 无 | Key 级 **tokens 配额** + **RPM 滑动窗口限速**，超限 429 |
+| 响应缓存 | 无 | 相同请求 TTL 内直接复用（命中不记日志、不耗额度），流式命令式可命中重放 |
+| 用量统计 | 无 | 按日 / 按 Key / 按渠道聚合 tokens |
+| 存储迁移 | 手工 | **Alembic 迁移**，启动自动 upgrade；预留 Postgres（`revgate-core[postgres]`） |
+| 管理台 | Vue 前端需构建 | 单文件原生 HTML，无构建，`/admin` 直接托管 |
 
 ## 架构
 
 ```
-客户端(OpenAI SDK / curl)
-        │  Authorization: Bearer sk-rev-...
+客户端(OpenAI SDK / Anthropic SDK / curl)
+        │  Authorization: Bearer sk-rev-...  或  x-api-key: sk-rev-...
         ▼
 ┌────────────────────────────── revgate-server ──────────────────────────────┐
-│  /v1/chat/completions ──► GatewayService.chat_stream()                     │
-│        │                      │ 1) 鉴权(sha256 key_hash)                   │
-│        │                      │ 2) Balancer.candidates(model) 选渠道        │
-│        │                      │ 3) 逐个尝试：Adapter.chat(req) → Delta...   │
-│        │                      │    首个 Delta 前失败 → 换下一个候选继续      │
-│        │                      │    首个 Delta 后失败 → 无法无感切换，终止    │
-│        │                      │ 4) 成功/失败回写 healthy、写 RequestLog     │
+│  /v1/chat/completions   /v1/messages（Anthropic 协议翻译层）                │
+│        │                                                                   │
+│        ├─ 1) 鉴权：sha256(key) 查 api_keys                                  │
+│        ├─ 2) 配额/RPM 检查（超限 → 429；注意在查缓存之前）                    │
+│        ├─ 3) 缓存查找（model+messages+采样参数 → hash；命中直接重放）         │
+│        └─ 4) GatewayService.chat_stream()                                  │
+│                 │ Balancer.candidates(model)  priority 分层 + 权重轮询       │
+│                 │ 跳过 max_concurrency 已满的候选                           │
+│                 │ 逐个尝试 Adapter.chat(req) → Delta ...                    │
+│                 │   首个 Delta 前失败 / 首 token 超时 → 换下一个候选         │
+│                 │   首个 Delta 后失败 → 无法无感切换，终止并记 error         │
+│                 │ 成功/失败回写 healthy、写 RequestLog（含 tokens）          │
+│                 │ 成功时累加 api_keys.used_tokens                           │
 │        ▼                                                                   │
-│  SSE 帧(chat.completion.chunk) / 完整 chat.completion JSON                 │
+│  SSE 帧 / 完整 JSON（按入口协议：OpenAI chunk 或 Anthropic event）           │
 │                                                                            │
 │  Watchdog 后台任务：定时 adapter.test()，连续失败 fail_limit 次 → healthy=false│
-│  /admin/api/* 管理 API + /admin 单页管理台                                 │
+│  /admin/api/* 管理 API：渠道/Key/日志/统计/适配器热重载 + /admin 管理台       │
 └────────────────────────────────────────────────────────────────────────────┘
-        │ build_adapter(channel) = config.yaml.adapters[type] + channel.config
-        ▼
-  Adapter 实例（openai-compat / web-session / mock-echo / 你自己注册的）
-        │ httpx 调上游
-        ▼
-  上游渠道（DeepSeek 官方 / one-api / 中转站 / 抓包逆向的网页接口）
 ```
 
 ### 目录结构（uv workspace，根虚拟环境统一管理）
@@ -53,38 +56,38 @@
 ```
 revgate/
 ├── pyproject.toml                 # workspace 根：members + dev 依赖 + pytest 配置
-├── uv.lock
-├── config.example.yaml            # 配置模板
-├── Dockerfile / docker-compose.yml
+├── uv.lock / alembic.ini / config.example.yaml / Dockerfile / docker-compose.yml
 ├── packages/
-│   ├── revgate-core/              # 领域核心，无 HTTP 框架依赖，可被 worker/CLI 复用
+│   ├── revgate-core/              # 领域核心，无 HTTP 框架依赖
 │   │   └── src/revgate_core/
-│   │       ├── config.py          # AppConfig（pydantic）+ yaml 加载 + 环境变量覆盖
-│   │       ├── adapter.py         # Adapter 抽象、ChatRequest/Delta、注册表、插件加载
+│   │       ├── config.py          # AppConfig（含 gateway/cache）+ 环境变量覆盖
+│   │       ├── adapter.py         # Adapter 协议、ChatRequest/Delta、注册表、插件加载、热重载
 │   │       ├── models.py          # ORM：Channel / ApiKey / RequestLog
-│   │       ├── db.py              # async engine/session
-│   │       ├── balancer.py        # 候选渠道筛选 + priority 分层 + 同优先级轮询
-│   │       ├── service.py         # 鉴权、转发、失败切换、状态回写、日志
+│   │       ├── db.py              # async engine + Alembic upgrade head
+│   │       ├── balancer.py        # priority 分层 + 平滑加权轮询
+│   │       ├── cache.py           # TTLCache + 请求指纹 make_cache_key
+│   │       ├── service.py         # 鉴权/限额/转发/失败切换/首token超时/并发上限/日志
 │   │       ├── watchdog.py        # 心跳巡检
-│   │       └── security.py        # key 生成/哈希/掩码、常量时间比较
-│   └── revgate-adapters/          # 内置适配器包
+│   │       ├── security.py
+│   │       └── migrations/        # Alembic env.py + versions/0001_baseline.py
+│   └── revgate-adapters/          # 内置适配器
 │       └── src/revgate_adapters/
 │           ├── openai_compat.py   # 正规渠道：任意 OpenAI 兼容上游直通
-│           ├── web_session.py     # 网页会话型逆向适配器「模板」（复制改造成具体站点）
+│           ├── web_session.py     # 网页会话型逆向适配器「模板」
 │           └── mock_echo.py       # 本地回显，联调/测试用
 ├── apps/
 │   └── revgate-server/
 │       └── src/revgate_server/
 │           ├── app.py             # create_app 工厂 + lifespan（启动 watchdog）
 │           ├── routes_openai.py   # /v1/models、/v1/chat/completions
+│           ├── routes_anthropic.py# /v1/messages（Claude Code / Cline 直连）
 │           ├── routes_admin.py    # /admin/api/*
 │           ├── schemas.py
-│           └── static/admin.html  # 单文件管理台（原生 JS，无构建）
+│           └── static/admin.html  # 单文件管理台
 ├── examples/custom_relay.py       # 自定义插件适配器示例
-├── docs/
-│   ├── architecture.md            # 数据流、失败语义、表结构、设计取舍
-│   └── adapter-guide.md           # 适配器开发指南（写逆向适配器前必读）
-└── tests/                         # 25 个测试，覆盖核心逻辑/API/适配器
+├── docs/{architecture,adapter-guide}.md
+├── CHANGELOG.md
+└── tests/                         # 44 个测试
 ```
 
 ## 快速开始
@@ -92,52 +95,44 @@ revgate/
 ```bash
 cd revgate
 uv sync                                   # 一次装齐 workspace 全部依赖
-
 cp config.example.yaml config.yaml        # 改掉 admin.token
 uv run revgate-server                     # 默认读 ./config.yaml，监听 127.0.0.1:3000
-
-# 开发调试（改代码自动重载）
-uv run revgate-server --reload
-
-# 跑测试
-uv run pytest -q
+uv run revgate-server --reload            # 开发模式：改代码自动重载
+uv run pytest -q                          # 跑测试
 ```
 
-打开 `http://127.0.0.1:3000/admin` 输入 `admin.token` 进入管理台：
+打开 `http://127.0.0.1:3000/admin` 输入 `admin.token`：**渠道** → 新增渠道（选适配器类型自动带出配置模板）；**令牌** → 生成 API Key（明文只显示一次，可设配额与 RPM）。
 
-1. **渠道** → 新增渠道：`名称` + `适配器类型`（下拉会带出配置模板）+ `配置 JSON`（填 `base_url` / `api_key` / `models`）
-2. **令牌** → 生成 API Key（明文只显示一次）
-3. 用 OpenAI SDK 即可调用：
+**OpenAI SDK**
 
 ```python
 from openai import OpenAI
 
-client = OpenAI(
-    api_key="sk-rev-xxxxxxxx",           # 管理台生成
-    base_url="http://127.0.0.1:3000/v1",
-)
-resp = client.chat.completions.create(
-    model="deepseek-chat",
-    messages=[{"role": "user", "content": "你好"}],
-)
+client = OpenAI(api_key="sk-rev-xxxx", base_url="http://127.0.0.1:3000/v1")
+resp = client.chat.completions.create(model="deepseek-chat", messages=[{"role": "user", "content": "你好"}])
 print(resp.choices[0].message.content)
-
-# 流式
-for chunk in client.chat.completions.create(
-    model="deepseek-chat",
-    messages=[{"role": "user", "content": "你好"}],
-    stream=True,
-):
-    if chunk.choices and chunk.choices[0].delta.content:
-        print(chunk.choices[0].delta.content, end="")
 ```
 
-或 curl：
+**Anthropic SDK（Claude Code / Cline 等直接改 base_url 即可）**
+
+```python
+import anthropic
+
+client = anthropic.Anthropic(api_key="sk-rev-xxxx", base_url="http://127.0.0.1:3000")
+msg = client.messages.create(
+    model="deepseek-chat", max_tokens=512,
+    system="你是助手", messages=[{"role": "user", "content": "你好"}],
+)
+print(msg.content[0].text)
+```
+
+`/v1/messages` 支持：`system`（字符串/块数组）、`messages` 的 `text` 块、`temperature/top_p/max_tokens/stop_sequences`、`stream`；`tools/tool_choice` 暂不支持（返回 400，见路线图）。`stop_reason` 做映射：`stop→end_turn`、`length→max_tokens`。
+
+**curl 流式**
 
 ```bash
 curl -N http://127.0.0.1:3000/v1/chat/completions \
-  -H "Authorization: Bearer sk-rev-xxxx" \
-  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-rev-xxxx" -H "Content-Type: application/json" \
   -d '{"model":"deepseek-chat","messages":[{"role":"user","content":"你好"}],"stream":true}'
 ```
 
@@ -147,66 +142,73 @@ curl -N http://127.0.0.1:3000/v1/chat/completions \
 |---|---|
 | `server.host / port` | 监听地址；裸机放在反代后面保持 `127.0.0.1` |
 | `admin.token` | 管理台密码 / `X-Admin-Token`。**务必改掉默认值** |
-| `database.url` | `sqlite+aiosqlite:///./data/revgate.db`；`data/` 必须挂卷持久化 |
-| `watchdog.enabled/interval/timeout/fail_limit` | 心跳巡检开关、周期（秒）、单渠道超时、连续失败摘除阈值 |
-| `plugins` | 额外适配器模块 dotted path 列表 |
+| `database.url` | 默认 sqlite；换 Postgres 用 `postgresql+asyncpg://...`（需装 `revgate-core[postgres]`） |
+| `watchdog.*` | 心跳巡检开关、周期、单渠道超时、连续失败摘除阈值 |
+| `gateway.first_token_timeout` | 首 token 超时秒数（默认 30，0=不限）；超时即判该渠道失败并切下一个 |
+| `cache.enabled / ttl / max_items` | 响应缓存开关、TTL 秒数、容量上限（LRU 淘汰） |
+| `plugins` | 额外适配器模块 dotted path 列表；`POST /admin/api/adapters/reload` 可热重载 |
 | `adapters.<type>` | 每个适配器类型的全局默认配置，渠道自身 config 覆盖它 |
 
-环境变量覆盖：`REVGATE_HOST`、`REVGATE_PORT`、`REVGATE_ADMIN_TOKEN`、`REVGATE_DATABASE_URL`、`REVGATE_CONFIG`（配置文件路径）。
+环境变量覆盖：`REVGATE_HOST`、`REVGATE_PORT`、`REVGATE_ADMIN_TOKEN`、`REVGATE_DATABASE_URL`、`REVGATE_CONFIG`。
+
+**渠道级字段**（管理 API / 管理台）：`priority`（越小越优先）、`weight`（同优先级权重）、`max_concurrency`（0=不限，满时请求跳到下一候选）。
+**Key 级字段**：`quota_tokens`（用量上限，0=不限，超限 429 `quota_exceeded`）、`rpm_limit`（每分钟请求上限，0=不限，超限 429 `rate_limit_exceeded`）。
+
+## 数据库迁移
+
+启动时会自动 `alembic upgrade head`（首次启动即建表）。手工操作：
+
+```bash
+uv run alembic upgrade head                    # 升级到最新
+uv run alembic revision --autogenerate -m "xxx" # 改了 models.py 后生成新迁移
+uv run alembic downgrade -1                    # 回退一步
+```
+
+> 用 REVGATE_DATABASE_URL 可指向别的库。v0.1 时代用 `create_all` 建过的 sqlite 文件（如有）请删掉重建，v0.2 起由 Alembic 接管。
 
 ## 部署
 
-**Docker（推荐，和现有 survey-mini 同机部署互不影响）**
-
 ```bash
-docker compose up -d --build      # 数据在 ./data，配置挂 ./config.yaml
+# Docker（推荐）
+docker compose up -d --build
+
+# 本地打包镜像上传（不走 CI）
+docker build -t revgate:0.2.0 .
+docker save revgate:0.2.0 | gzip > revgate-0.2.0.tar.gz
+# 服务器：docker load < revgate-0.2.0.tar.gz && docker compose up -d --no-build
 ```
 
-**本地打包镜像上传**（不走 CI，符合你的习惯）
+> 注：编写环境无 Docker，`Dockerfile` / `docker-compose.yml` 未实际 build 验证（**未验证**）；首次部署请本地 build 一次。
 
-```bash
-docker build -t revgate:0.1.0 .
-docker save revgate:0.1.0 | gzip > revgate-0.1.0.tar.gz
-# 传到服务器后：docker load < revgate-0.1.0.tar.gz && docker compose up -d --no-build
-```
-
-> 注：本文档编写环境没有 Docker，`Dockerfile` / `docker-compose.yml` 未实际 build 验证（**未验证**），首次部署请先本地 build 一次确认。
-
-**反向代理要点（Nginx / Caddy）**：SSE 流式必须关闭缓冲，否则前端会卡到结束才一次性出来。
+反向代理要点（SSE 必须关缓冲）：
 
 ```nginx
 location /revgate/ {
     proxy_pass http://127.0.0.1:3000/;
     proxy_http_version 1.1;
-    proxy_buffering off;          # SSE 必须
+    proxy_buffering off;
     proxy_cache off;
     proxy_read_timeout 600s;
 }
 ```
 
-（代码已带 `X-Accel-Buffering: no` 响应头，Nginx 会识别。）
-
 ## 二次开发
 
-新增一个适配器只需要 4 步（详见 `docs/adapter-guide.md`）：
-
-1. 在 `packages/revgate-adapters/src/revgate_adapters/` 新建 `<站点>.py`，或单独建插件包/目录
-2. 继承 `Adapter`，设置 `type_name / description / config_template`
-3. 实现 `async def test()` 和 `async def chat(req)`（异步生成器，yield `Delta`）
-4. 用 `@register_adapter` 装饰；放在包外时在 `config.yaml` 的 `plugins` 里加模块路径
-
-`examples/custom_relay.py` 是继承 `openai-compat` 改一改就成的示例（加自定义鉴权头/请求路径）。
+- 新增适配器 4 步：见 `docs/adapter-guide.md`（`web_session.py` 是复制即用的模板，`examples/custom_relay.py` 是插件示例）。
+- 改完适配器不用重启：管理台「重载适配器」或 `POST /admin/api/adapters/reload`。
+- 改了 `models.py` 记得 `uv run alembic revision --autogenerate -m "..."` 生成迁移。
+- 详细设计取舍见 `docs/architecture.md`，版本变更见 `CHANGELOG.md`。
 
 ## 路线图
 
-- **v0.1（当前）**：OpenAI 兼容接口（流式/非流式）、渠道/Key/日志、失败切换、心跳巡检、管理台、内置 3 个适配器
-- **v0.2**：Anthropic `/v1/messages` 兼容层（Claude Code / Cline 直连）；响应缓存（同请求短时幂等）；渠道并发上限
-- **v0.3**：用量统计（tokens/日、按 Key/渠道聚合）、配额与速率限制；Alembic 迁移 + Postgres 支持
-- **v0.4**：管理台升级（渠道 config 表单化、日志筛选、图表）；适配器热加载（不重启进程）
-- **v0.5**：多节点部署（共享 Postgres）与渠道级权重
+- **v0.1**：OpenAI 兼容接口、渠道/Key/日志、失败切换、心跳巡检、管理台、3 个内置适配器
+- **v0.2（当前）**：Anthropic `/v1/messages`、响应缓存、Key 配额与 RPM、渠道并发上限、首 token 超时切换、平滑加权轮询、用量统计、Alembic 迁移 + Postgres 预留、适配器热重载、管理台升级
+- **v0.3**：工具调用（OpenAI `tools/tool_calls` 与 Anthropic `tools` 的翻译与回流）、Anthropic `thinking` 块 / OpenAI `reasoning_content` 的流式映射
+- **v0.4**：多节点部署（共享 Postgres + 分布式 RPM）、Prometheus 指标、日志导出与按 Key 计费账单
+- **v0.5**：管理台体验升级（渠道配置表单化、图表）、AES 加密存储渠道凭据
 
 ## 合规与边界
 
-- 本项目代码为原创 clean-room 实现，MIT 协议；**不含任何针对具体站点的逆向绕过代码**——`web-session` 只是通用模板，具体的私有接口要你自己抓包后填。
+- 本项目为原创 clean-room 实现，MIT 协议；**不含任何针对具体站点的逆向绕过代码**——`web-session` 只是通用模板，具体私有接口要你自己抓包后填。
 - 用逆向适配器访问第三方服务可能违反该服务条款、存在封号/接口失效风险，请自行评估、自用为主，不要在对外收费产品里把 SLA 押在逆向渠道上（对外商业化建议走 `openai-compat` 接正规/中转渠道）。
 - 管理端默认口令必须改；建议反代加 IP 白名单或仅内网访问 `/admin`。

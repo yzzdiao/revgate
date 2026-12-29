@@ -20,6 +20,16 @@ watchdog:
 logging:
   level: INFO
 
+gateway:
+  # 首 token 超时（秒）：适配器超过这个时间还没吐第一个字就判定失败并切换候选渠道；0 = 不限制
+  first_token_timeout: 30
+
+cache:
+  # 相同请求（model + messages + 采样参数）在 TTL 内直接复用上次结果；命中不记日志、不消耗 Key 额度
+  enabled: true
+  ttl: 300
+  max_items: 500
+
 # 额外适配器插件（dotted path），模块内用 @register_adapter 注册
 plugins: []
 # plugins:

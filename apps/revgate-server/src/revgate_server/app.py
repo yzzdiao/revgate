@@ -13,12 +13,14 @@ from revgate_core import (
     AppConfig,
     Database,
     GatewayService,
+    TTLCache,
     Watchdog,
     load_config,
     load_plugins,
 )
 
 from .routes_admin import router as admin_router
+from .routes_anthropic import router as anthropic_router
 from .routes_openai import router as openai_router
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -41,6 +43,7 @@ def create_app(
     db = Database(cfg.database.url)
     service = GatewayService(db, cfg)
     watchdog = Watchdog(db, cfg, service)
+    cache = TTLCache(ttl=cfg.cache.ttl, max_items=cfg.cache.max_items) if cfg.cache.enabled else None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -59,18 +62,20 @@ def create_app(
                     pass
             await db.dispose()
 
-    app = FastAPI(title="RevGate", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="RevGate", version="0.2.0", lifespan=lifespan)
     app.state.config = cfg
     app.state.db = db
     app.state.service = service
     app.state.watchdog = watchdog
+    app.state.cache = cache
 
     app.include_router(openai_router)
+    app.include_router(anthropic_router)
     app.include_router(admin_router)
 
     @app.exception_handler(HTTPException)
     async def http_exc_handler(request: Request, exc: HTTPException):
-        # 业务路由把 OpenAI 风格错误放在 detail={"error": {...}}，这里直接平铺出去
+        # 业务路由把协议错误体放在 detail 里（OpenAI: {"error": {...}} / Anthropic: {"type":"error","error":{...}}），这里原样输出
         if isinstance(exc.detail, dict) and "error" in exc.detail:
             return JSONResponse(status_code=exc.status_code, content=exc.detail)
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})

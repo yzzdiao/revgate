@@ -35,12 +35,26 @@ class LoggingConfig(BaseModel):
     level: str = "INFO"
 
 
+class GatewayConfig(BaseModel):
+    # 首 token 超时（秒）：适配器超过该时间还没有吐出第一个 Delta 就判定失败并切换候选渠道；0 表示不限制
+    first_token_timeout: float = 30.0
+
+
+class CacheConfig(BaseModel):
+    # 相同的 chat 请求（model + messages + 采样参数）在 TTL 内直接返回缓存，省上游额度
+    enabled: bool = True
+    ttl: int = 300
+    max_items: int = 500
+
+
 class AppConfig(BaseModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
     admin: AdminConfig = Field(default_factory=AdminConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     watchdog: WatchdogConfig = Field(default_factory=WatchdogConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    gateway: GatewayConfig = Field(default_factory=GatewayConfig)
+    cache: CacheConfig = Field(default_factory=CacheConfig)
     # 需要额外导入的插件模块（dotted path），模块内用 @register_adapter 注册适配器
     plugins: list[str] = Field(default_factory=list)
     # 每个适配器类型的全局默认配置；渠道自己的 config 优先级更高

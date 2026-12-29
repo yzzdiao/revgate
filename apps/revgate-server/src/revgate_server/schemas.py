@@ -12,6 +12,8 @@ class ChannelCreate(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
     models: list[str] | None = None  # 不填则取适配器的 supported_models()
     priority: int = 10
+    weight: int = Field(default=1, ge=1)
+    max_concurrency: int = Field(default=0, ge=0)
     enabled: bool = True
 
 
@@ -20,13 +22,19 @@ class ChannelUpdate(BaseModel):
     config: dict[str, Any] | None = None
     models: list[str] | None = None
     priority: int | None = None
+    weight: int | None = Field(default=None, ge=1)
+    max_concurrency: int | None = Field(default=None, ge=0)
     enabled: bool | None = None
 
 
 class KeyCreate(BaseModel):
     name: str = Field(default="", max_length=64)
+    quota_tokens: int = Field(default=0, ge=0)  # 0 = 不限额
+    rpm_limit: int = Field(default=0, ge=0)     # 0 = 不限速
 
 
 class KeyUpdate(BaseModel):
     name: str | None = None
     enabled: bool | None = None
+    quota_tokens: int | None = Field(default=None, ge=0)
+    rpm_limit: int | None = Field(default=None, ge=0)

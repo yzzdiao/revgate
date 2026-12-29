@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import importlib
+import sys
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -105,6 +106,8 @@ class Adapter(ABC):
 # ---------------------------------------------------------------------------
 
 _REGISTRY: dict[str, type[Adapter]] = {}
+# 热重载期间允许同名覆盖（模块 reload 会生成新的类对象）
+_RELOADING: bool = False
 
 
 def register_adapter(cls: type[Adapter]) -> type[Adapter]:
@@ -112,7 +115,7 @@ def register_adapter(cls: type[Adapter]) -> type[Adapter]:
     name = cls.type_name
     if not name:
         raise ValueError(f"{cls.__name__} 没有设置 type_name")
-    if name in _REGISTRY and _REGISTRY[name] is not cls:
+    if name in _REGISTRY and _REGISTRY[name] is not cls and not _RELOADING:
         raise ValueError(f"适配器类型重复注册: {name}")
     _REGISTRY[name] = cls
     return cls
@@ -143,3 +146,27 @@ def load_plugins(module_paths: list[str]) -> None:
             importlib.import_module(path)
         except Exception as e:  # 插件坏了不影响主服务启动，但要明确打日志
             raise RuntimeError(f"加载插件 {path} 失败: {e}") from e
+
+
+def reload_adapters(extra_modules: list[str] | None = None) -> list[str]:
+    """热重载所有已注册适配器所在的模块（含 config.plugins），不重启进程即可生效。
+
+    适配器是「每次请求新建实例」，所以 reload 完成后下一个请求就用新类；
+    现有渠道的配置不受影响。返回重载后的适配器类型列表。
+    """
+    global _RELOADING
+    modules = {cls.__module__ for cls in _REGISTRY.values()}
+    modules.update(extra_modules or [])
+    _RELOADING = True
+    try:
+        for name in sorted(modules):
+            try:
+                if name in sys.modules:
+                    importlib.reload(sys.modules[name])
+                else:
+                    importlib.import_module(name)
+            except Exception as e:
+                raise RuntimeError(f"重载适配器模块 {name} 失败: {e}") from e
+    finally:
+        _RELOADING = False
+    return sorted(_REGISTRY)

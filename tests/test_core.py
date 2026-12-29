@@ -67,3 +67,61 @@ def test_balancer_round_robin_within_same_priority():
     chs = [_ch(1, 1), _ch(2, 1), _ch(3, 1)]
     firsts = [[c.id for c in b.candidates(chs, "m")][0] for _ in range(6)]
     assert firsts == [1, 2, 3, 1, 2, 3]
+
+
+def test_balancer_weighted_round_robin_3_to_1():
+    """权重 3:1 时每 4 次必出 3 次 A、1 次 B，且均匀分布（平滑加权轮询）。"""
+    b = Balancer()
+    c1 = _ch(1, 1)
+    c2 = _ch(2, 1)
+    c1.weight = 3
+    c2.weight = 1
+    firsts = [[c.id for c in b.candidates([c1, c2], "m")][0] for _ in range(8)]
+    assert firsts == [1, 1, 2, 1, 1, 1, 2, 1]
+    assert firsts.count(1) == 6 and firsts.count(2) == 2
+
+
+def test_balancer_failover_keeps_rest_of_group_as_backup():
+    b = Balancer()
+    c1 = _ch(1, 1)
+    c2 = _ch(2, 1)
+    c1.weight = 5
+    c2.weight = 1
+    order = [c.id for c in b.candidates([c1, c2], "m")]
+    assert order[0] == 1 and set(order) == {1, 2}
+
+
+def test_ttl_cache_set_get_and_evict():
+    from revgate_core import TTLCache
+
+    c = TTLCache(ttl=60, max_items=2)
+    c.set("a", 1)
+    c.set("b", 2)
+    assert c.get("a") == 1
+    c.set("c", 3)  # 超出 max_items，淘汰最久未用的 b
+    assert c.get("b") is None and c.get("a") == 1 and c.get("c") == 3
+
+
+def test_ttl_cache_expires():
+    import time
+
+    from revgate_core import TTLCache
+
+    c = TTLCache(ttl=0.05, max_items=10)
+    c.set("k", "v")
+    assert c.get("k") == "v"
+    time.sleep(0.08)
+    assert c.get("k") is None
+
+
+def test_make_cache_key_ignores_stream_but_not_content():
+    from revgate_core import make_cache_key
+
+    base = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "temperature": 0.1}
+    k1 = make_cache_key({**base, "stream": False})
+    k2 = make_cache_key({**base, "stream": True, "stream_options": {"include_usage": True}})
+    assert k1 == k2
+    k3 = make_cache_key({**base, "messages": [{"role": "user", "content": "bye"}]})
+    assert k1 != k3
+    k4 = make_cache_key({**base, "temperature": 0.9})
+    assert k1 != k4

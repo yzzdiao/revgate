@@ -59,3 +59,40 @@ v0.1 用 `Base.metadata.create_all` 建表；v0.3 接 Alembic 迁移（届时 `D
 - **配置优先级**：`config.yaml.adapters[type]` 全局默认 < 渠道 `config` 字段；这样多账号同类型渠道只写差异字段。
 - **鉴权**：API Key 用 sha256（无需加盐：key 本身 256bit 随机），管理口令用 `hmac.compare_digest` 常量时间比较。
 - **不碰 AGPL**：所有代码从头写；适配器只需遵守 `Adapter` 抽象（`test` + `chat`），协议定义本身就是通用网关模式，不依赖 free-one-api 的任何实现细节。
+
+## 6. v0.2 新增链路细节
+
+### 请求入口顺序（OpenAI / Anthropic 一致）
+1. 路由鉴权 `require_api_key`（Bearer / x-api-key → sha256 查库）
+2. 协议翻译（Anthropic：`system` → 首条 system message，content 块数组展平；`stop_sequences` → `stop`）
+3. **限额检查先于缓存**：`service.check_key_limits(key)` → 配额（`used_tokens >= quota_tokens`）→ 429 `quota_exceeded`；RPM（60s 滑动窗口）→ 429 `rate_limit_exceeded`。放在缓存之前，避免超限 Key 蹭缓存。
+4. 缓存查找：`make_cache_key(payload)` 哈希 `model/messages/system/采样参数/其余未知字段`，忽略 `stream/stream_options`。命中 → 非流式直接返回 JSON、流式用 `_replay_stream` 按原协议重放 SSE，响应头 `X-RevGate-Cache: hit`，**不写日志、不计配额**。
+5. `service.chat_stream`：候选渠道 → 过滤并发已满（`_inflight[id] >= max_concurrency`） → 逐个尝试；**首个 Delta 用 `asyncio.wait_for(..., first_token_timeout)` 限时**，超时转 `AdapterError("首 token 超时")` 计入失败并可切换下一候选；成功后写缓存（仅流正常结束/非流成功且内容非空）。
+6. `_write_log`：记录 `prompt/completion/total_tokens`（来自 Delta.usage），同时 `api_keys.used_tokens += total_tokens`（仅 status=ok）。
+
+### 渠道选择（平滑加权轮询）
+同优先级组内用 Nginx smooth WRR：每次 `cur[ch] += weight`，取最大者为本次首选并 `cur[best] -= sum(weights)`。权重全 1 时等价轮询；3:1 时序列为 `A,A,B,A` 循环。组内其余渠道保持原顺序跟在首选之后作为 failover 后备。
+
+### 并发计数
+`GatewayService._inflight: dict[int, int]`，单进程 asyncio 事件循环内「检查 + 自增」之间没有 await，天然原子；在 `finally` 中自减，覆盖正常结束/异常/流中断/超时取消。多副本部署时各进程独立计数（v0.4 计划分布式化）。
+
+### 新表字段（迁移 0001_baseline）
+- `channels`: `weight`(default 1)、`max_concurrency`(default 0)
+- `api_keys`: `quota_tokens`(0)、`used_tokens`(0)、`rpm_limit`(0)
+- `request_logs`: `prompt_tokens`(0)、`completion_tokens`(0)、`total_tokens`(0)
+
+### Anthropic 协议映射
+| Anthropic | 内部/OpenAI |
+|---|---|
+| `system`（str / block[]） | 前置 `{"role":"system"}` message |
+| `messages[].content` 数组 | 只取 `type=text` 块拼接；`image` → `[image]` 占位 |
+| `stop_sequences` | `extra["stop"]` |
+| `stop_reason` | stop→`end_turn`、length→`max_tokens`、tool_calls→`tool_use` |
+| `tools/tool_choice` | 暂不支持 → 400 `invalid_request_error` |
+| 流式事件 | `message_start` → `content_block_start(0)` → N×`content_block_delta(text_delta)` → `content_block_stop` → `message_delta(stop_reason, usage)` → `message_stop` |
+
+### 热重载
+`reload_adapters(extra_modules)`：收集注册表中所有类的 `__module__` + `config.plugins`，置 `_RELOADING=True` 后 `importlib.reload`（未导入的走 `import_module`），期间 `register_adapter` 允许同名覆盖新类。适配器每请求实例化，所以下一次请求即用新实现；渠道数据不受影响。
+
+### Alembic
+`Database.init()` → 线程内 `command.upgrade(cfg, "head")`（在 `asyncio.to_thread` 里跑，因为 async env.py 内部自己 `asyncio.run`）。`env.py` URL 优先级：程序设置的 `sqlalchemy.url` > 环境变量 `REVGATE_DATABASE_URL` > 默认 sqlite。全量 `render_as_batch=True`，方便 sqlite 改列。

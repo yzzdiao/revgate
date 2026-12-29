@@ -47,7 +47,8 @@ class MyAdapter(Adapter):
 - **风控与指纹**：固定 `User-Agent`、必要时带全浏览器头；不要高频并发重试同一个账号。渠道按账号拆（一账号一渠道，同 priority 轮询），被风控时只挂一个渠道。
 - **流式分帧不稳定**：上游可能把一段文字拆成多个字段（`delta.content` / `delta.reasoning_content` / 自定义字段），用抓包对照 `_extract_delta` 兜底分支。
 - **会话/对话 ID**：多轮场景部分站点要求带 `conversation_id`/`parent_message_id`，无状态网关拿不到历史上下文——要么用上游新建会话（忽略 ID），要么在 adapter 内部按 messages 哈希做短期缓存（注意内存上限）。
-- **中途失败不可切换**：首个 Delta 吐出去之后没法无感换渠道（这是所有网关的共性）。如果上游容易「开头成功、中途 429」，考虑在服务层加首 token 超时或缓冲半句再发（当前 v0.1 未实现，属 v0.2 候选）。
+- **中途失败不可切换**：首个 Delta 吐出去之后没法无感换渠道（这是所有网关的共性）。如果上游容易「开头成功、中途 429」，v0.2 已提供 `gateway.first_token_timeout`（首 token 超时即在「首个 Delta 前」判定失败并切换候选）；更细的「缓冲半句再发」仍在路线图中。
+- **改完适配器不用重启**：`@register_adapter` 的类在模块 import 时注册；管理台点「重载适配器」或 `POST /admin/api/adapters/reload` 会对所有已注册模块（含 `config.plugins`）执行 `importlib.reload`，下一个请求即生效。注意 reload 期间模块级临时状态会重置，不要在模块全局变量里存会话/缓存。
 - **超时**：`test()` 的 timeout 由 `watchdog.timeout` 兜底；`chat` 里 httpx 超时建议 120~180s，SSE 读使用 `client.stream` 逐行读。
 - **错误要带上原文**：`AdapterError(f"HTTP {status}: {body[:300]}")`，日志表 `last_error` 只存前 2000 字，够排查。
 

@@ -30,6 +30,8 @@ class Channel(Base):
     # 健康状态：由热路径失败或 watchdog 巡检改写；和 enabled 区分开，管理员不用手动重新启用
     healthy: Mapped[bool] = mapped_column(Boolean, default=True)
     priority: Mapped[int] = mapped_column(Integer, default=10)  # 数字越小越优先
+    weight: Mapped[int] = mapped_column(Integer, default=1)  # 同优先级内的平滑加权轮询权重
+    max_concurrency: Mapped[int] = mapped_column(Integer, default=0)  # 渠道并发上限，0=不限
 
     fail_count: Mapped[int] = mapped_column(Integer, default=0)
     last_test_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -50,6 +52,10 @@ class ApiKey(Base):
     key_preview: Mapped[str] = mapped_column(String(64), default="")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     request_count: Mapped[int] = mapped_column(Integer, default=0)
+    # 配额：0 表示不限。used_tokens 累计成功请求消耗的总 tokens
+    quota_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    used_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    rpm_limit: Mapped[int] = mapped_column(Integer, default=0)  # 每分钟请求数上限，0=不限
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
@@ -67,4 +73,8 @@ class RequestLog(Base):
     stream: Mapped[bool] = mapped_column(Boolean, default=False)
     status: Mapped[str] = mapped_column(String(16), default="ok")  # ok / error
     latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    # 用量：上游返回 usage 时记录；缺失时均为 0
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    total_tokens: Mapped[int] = mapped_column(Integer, default=0)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)

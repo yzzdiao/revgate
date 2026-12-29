@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 
 import pytest
@@ -26,6 +27,51 @@ class MockFailAdapter(Adapter):
         if False:  # pragma: no cover —— 让它成为异步生成器
             yield Delta()
         raise AdapterError("mock fail")
+
+
+@register_adapter
+class MockSlowAdapter(Adapter):
+    """仅测试用：等一会儿再回显，用于验证渠道并发上限。"""
+
+    type_name = "mock-slow"
+    description = "慢速回显（仅测试）"
+    config_template = {"models": ["slow-model"], "delay": 0.25}
+
+    def supported_models(self) -> list[str]:
+        return list(self.config.get("models") or ["slow-model"])
+
+    async def test(self) -> tuple[bool, str]:
+        return True, "ok"
+
+    async def chat(self, req: ChatRequest) -> AsyncIterator[Delta]:
+        await asyncio.sleep(float(self.config.get("delay", 0.25)))
+        last = ""
+        for m in reversed(req.messages):
+            if m.get("role") == "user":
+                last = str(m.get("content", ""))
+                break
+        yield Delta(content="slow: " + last)
+        yield Delta(finish_reason="stop", usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2})
+
+
+@register_adapter
+class MockHangAdapter(Adapter):
+    """仅测试用：迟迟不吐第一个 token，用于验证首 token 超时切换。"""
+
+    type_name = "mock-hang"
+    description = "卡住不回显（仅测试）"
+    config_template = {"models": ["hang-model"], "delay": 5}
+
+    def supported_models(self) -> list[str]:
+        return list(self.config.get("models") or ["hang-model"])
+
+    async def test(self) -> tuple[bool, str]:
+        return True, "ok"
+
+    async def chat(self, req: ChatRequest) -> AsyncIterator[Delta]:
+        await asyncio.sleep(float(self.config.get("delay", 5)))
+        yield Delta(content="too late")
+        yield Delta(finish_reason="stop")
 
 
 ADMIN_TOKEN = "test-admin-token"

@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, func, select
 
 from revgate_core import (
     ApiKey,
@@ -15,8 +16,10 @@ from revgate_core import (
     list_adapters,
     mask_key,
     new_api_key,
+    reload_adapters,
     safe_equals,
 )
+from revgate_core.models import utcnow
 
 from .schemas import ChannelCreate, ChannelUpdate, KeyCreate, KeyUpdate
 
@@ -48,6 +51,8 @@ def channel_out(c: Channel) -> dict:
         "enabled": c.enabled,
         "healthy": c.healthy,
         "priority": c.priority,
+        "weight": c.weight,
+        "max_concurrency": c.max_concurrency,
         "fail_count": c.fail_count,
         "last_test_at": _iso(c.last_test_at),
         "last_error": c.last_error,
@@ -62,6 +67,9 @@ def key_out(k: ApiKey) -> dict:
         "key_preview": k.key_preview,
         "enabled": k.enabled,
         "request_count": k.request_count,
+        "quota_tokens": k.quota_tokens,
+        "used_tokens": k.used_tokens,
+        "rpm_limit": k.rpm_limit,
         "last_used_at": _iso(k.last_used_at),
         "created_at": _iso(k.created_at),
     }
@@ -77,6 +85,17 @@ async def auth_check() -> dict:
 @router.get("/adapters", dependencies=[Depends(require_admin)])
 async def adapters() -> dict:
     return {"items": list_adapters()}
+
+
+@router.post("/adapters/reload", dependencies=[Depends(require_admin)])
+async def adapters_reload(request: Request) -> dict:
+    """热重载所有已注册适配器模块（含 config.plugins），不重启进程。"""
+    cfg = request.app.state.config
+    try:
+        types = reload_adapters(cfg.plugins)
+    except RuntimeError as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+    return {"ok": True, "adapters": types}
 
 
 # ---------------------------------------------------------------- 渠道
@@ -113,6 +132,8 @@ async def create_channel(request: Request, body: ChannelCreate) -> dict:
             config=json.dumps(body.config, ensure_ascii=False),
             models=json.dumps(models, ensure_ascii=False),
             priority=body.priority,
+            weight=body.weight,
+            max_concurrency=body.max_concurrency,
             enabled=body.enabled,
             healthy=True,
         )
@@ -137,6 +158,10 @@ async def update_channel(request: Request, channel_id: int, body: ChannelUpdate)
             ch.models = json.dumps(body.models, ensure_ascii=False)
         if body.priority is not None:
             ch.priority = body.priority
+        if body.weight is not None:
+            ch.weight = body.weight
+        if body.max_concurrency is not None:
+            ch.max_concurrency = body.max_concurrency
         if body.enabled is not None:
             ch.enabled = body.enabled
             if body.enabled:
@@ -181,7 +206,13 @@ async def create_key(request: Request, body: KeyCreate) -> dict:
     raw = new_api_key()
     db = request.app.state.db
     async with db.session() as s:
-        k = ApiKey(name=body.name, key_hash=hash_key(raw), key_preview=mask_key(raw))
+        k = ApiKey(
+            name=body.name,
+            key_hash=hash_key(raw),
+            key_preview=mask_key(raw),
+            quota_tokens=body.quota_tokens,
+            rpm_limit=body.rpm_limit,
+        )
         s.add(k)
         await s.commit()
         await s.refresh(k)
@@ -201,6 +232,10 @@ async def update_key(request: Request, key_id: int, body: KeyUpdate) -> dict:
             k.name = body.name
         if body.enabled is not None:
             k.enabled = body.enabled
+        if body.quota_tokens is not None:
+            k.quota_tokens = body.quota_tokens
+        if body.rpm_limit is not None:
+            k.rpm_limit = body.rpm_limit
         await s.commit()
         await s.refresh(k)
         return key_out(k)
@@ -218,7 +253,7 @@ async def delete_key(request: Request, key_id: int) -> dict:
     return {"ok": True}
 
 
-# ---------------------------------------------------------------- 日志 & 概览
+# ---------------------------------------------------------------- 日志 & 统计
 @router.get("/logs", dependencies=[Depends(require_admin)])
 async def list_logs(
     request: Request,
@@ -243,6 +278,9 @@ async def list_logs(
             "stream": r.stream,
             "status": r.status,
             "latency_ms": r.latency_ms,
+            "prompt_tokens": r.prompt_tokens,
+            "completion_tokens": r.completion_tokens,
+            "total_tokens": r.total_tokens,
             "error": r.error,
         }
         for r in rows
@@ -250,15 +288,84 @@ async def list_logs(
     return {"items": items, "total": total}
 
 
+@router.get("/stats/usage", dependencies=[Depends(require_admin)])
+async def usage_stats(request: Request, days: int = Query(default=7, ge=1, le=90)) -> dict:
+    """近 N 天用量：按日、按 Key、按渠道聚合 tokens 与请求数。"""
+    db = request.app.state.db
+    since = utcnow() - timedelta(days=days)
+    async with db.session() as s:
+        day_rows = (
+            await s.execute(
+                select(
+                    func.date(RequestLog.created_at).label("day"),
+                    func.count(RequestLog.id).label("requests"),
+                    func.sum(case((RequestLog.status == "error", 1), else_=0)).label("errors"),
+                    func.sum(RequestLog.prompt_tokens).label("prompt_tokens"),
+                    func.sum(RequestLog.completion_tokens).label("completion_tokens"),
+                    func.sum(RequestLog.total_tokens).label("total_tokens"),
+                )
+                .where(RequestLog.created_at >= since)
+                .group_by(func.date(RequestLog.created_at))
+                .order_by(func.date(RequestLog.created_at))
+            )
+        ).all()
+        by_key = (
+            await s.execute(
+                select(
+                    RequestLog.key_name,
+                    func.count(RequestLog.id).label("requests"),
+                    func.sum(RequestLog.total_tokens).label("total_tokens"),
+                )
+                .where(RequestLog.created_at >= since)
+                .group_by(RequestLog.key_name)
+                .order_by(func.sum(RequestLog.total_tokens).desc())
+                .limit(20)
+            )
+        ).all()
+        by_channel = (
+            await s.execute(
+                select(
+                    RequestLog.channel_name,
+                    func.count(RequestLog.id).label("requests"),
+                    func.sum(RequestLog.total_tokens).label("total_tokens"),
+                )
+                .where(RequestLog.created_at >= since)
+                .group_by(RequestLog.channel_name)
+                .order_by(func.sum(RequestLog.total_tokens).desc())
+                .limit(20)
+            )
+        ).all()
+    return {
+        "days": [
+            {
+                "date": str(r.day),
+                "requests": int(r.requests or 0),
+                "errors": int(r.errors or 0),
+                "prompt_tokens": int(r.prompt_tokens or 0),
+                "completion_tokens": int(r.completion_tokens or 0),
+                "total_tokens": int(r.total_tokens or 0),
+            }
+            for r in day_rows
+        ],
+        "by_key": [{"key_name": r.key_name, "requests": int(r.requests or 0), "total_tokens": int(r.total_tokens or 0)} for r in by_key],
+        "by_channel": [{"channel_name": r.channel_name, "requests": int(r.requests or 0), "total_tokens": int(r.total_tokens or 0)} for r in by_channel],
+    }
+
+
 @router.get("/overview", dependencies=[Depends(require_admin)])
 async def overview(request: Request) -> dict:
     db = request.app.state.db
+    today = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
     async with db.session() as s:
         channels = (await s.execute(select(Channel))).scalars().all()
         key_count = (await s.execute(select(func.count(ApiKey.id)))).scalar_one()
         log_count = (await s.execute(select(func.count(RequestLog.id)))).scalar_one()
         err_count = (
             await s.execute(select(func.count(RequestLog.id)).where(RequestLog.status == "error"))
+        ).scalar_one()
+        tokens_total = (await s.execute(select(func.coalesce(func.sum(RequestLog.total_tokens), 0)))).scalar_one()
+        tokens_today = (
+            await s.execute(select(func.coalesce(func.sum(RequestLog.total_tokens), 0)).where(RequestLog.created_at >= today))
         ).scalar_one()
     return {
         "channels_total": len(channels),
@@ -267,4 +374,6 @@ async def overview(request: Request) -> dict:
         "keys_total": key_count,
         "requests_total": log_count,
         "requests_error": err_count,
+        "tokens_total": int(tokens_total or 0),
+        "tokens_today": int(tokens_today or 0),
     }
