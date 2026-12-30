@@ -1,5 +1,18 @@
 # 变更日志
 
+## v0.8.2
+
+长上下文适配：解决 Agent 客户端（大系统提示 + 大量工具 schema）把 DeepSeek 网页版输入顶爆、报「内容超长 (input_exceeds_limit)」的问题。
+
+- `deepseek-web` 适配器：
+  - prompt 先按 `max_prompt_chars`（默认 30000 字符）压缩；上游仍报超长时自动降到 8000 字符**重试一次**，不会直接把错误抛给客户端；
+  - 新压缩策略按 `System/User/Assistant` 角色分段：当前这一问一定保留，System 段留头（身份）留尾（工具与输出协议），早期历史从最近往前尽量保留，并在中间插入「（上下文过长，已省略较早的中间内容）」；
+  - 超长错误信息里附带「本次 prompt N 字符」，方便定位客户端请求体量。
+- 工具提示瘦身：`build_tool_instructions` 默认紧凑模式（`- name(a:string,b?:integer): 描述`，描述截 160 字），并设 12000 字符总预算，超出的工具只列名字；渠道配置 `tool_instructions: "full"` 可回到完整 JSON Schema。
+- 判定修正：`input_exceeds_limit` / `context length` 这类**客户端请求问题不再计为渠道故障**，避免把健康渠道标记成不健康（新增 `service.is_client_side_error`）。
+- token 掉登录时给出可操作提示：上游回 `INVALID_TOKEN` / `Authorization Failed`（账号被登出/风控）时，报错翻译为「渠道账号已在 DeepSeek 侧登出，请到控制台「我的 DeepSeek」重新扫码登录」，不再只吐一行上游原文；
+- 测试 116 个全绿（新增压缩/重试/紧凑提示/故障判定/token 提示 6 个用例）。
+
 ## v0.8.1
 
 工具调用模拟（function calling emulation）：让没有 tools 协议的上游（如 DeepSeek 网页版）也能服务 Agent / IDE 类客户端。

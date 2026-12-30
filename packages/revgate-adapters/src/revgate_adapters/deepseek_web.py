@@ -23,8 +23,8 @@
    命中判据见 session.py（首条 user 一致 + 客户端回放的上轮 assistant 与本地记录一致）。
 
 限制（如实标注）：
-- 不支持 OpenAI function calling（free-one-api 的 DS_WebAgent 靠注入提示词模拟，暂不实现）；
-  带 tools 的请求会被网关的能力过滤自动路由到官方 API 渠道（deepseek / openai-compat）。
+- 原生不支持 OpenAI function calling：由网关 `revgate_core.toolcall` 做提示词模拟（v0.8.1），
+  带 tools 的请求也能走本渠道；模拟失败时才会回落官方 API 渠道。
 - 需要用户自备登录态 userToken 与 sha3_wasm_bg.wasm，且需要 ``pip install wasmtime``。
 - 会话记录只存在进程内存，多 worker 部署时各进程独立。
 """
@@ -33,6 +33,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
+import re
 import threading
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -44,10 +46,111 @@ from revgate_core.adapter import Adapter, AdapterError, ChatRequest, Delta, regi
 
 from .session import ConversationStore, TurnPlan
 
+log = logging.getLogger("revgate.adapters.deepseek_web")
+
 DEFAULT_BASE_URL = "https://chat.deepseek.com"
 COMPLETION_PATH = "/api/v0/chat/completion"
 CHALLENGE_PATH = "/api/v0/chat/create_pow_challenge"
 SESSION_CREATE_PATH = "/api/v0/chat_session/create"
+
+# 网页端输入长度上限：正常先按 30000 字符发，超长时压到 8000 字符重试一次
+DEFAULT_MAX_PROMPT_CHARS = 30000
+LENGTH_RETRY_CHARS = 8000
+
+# 账号在网页端被登出/风控时，上游回这些信息；要翻译成「去重新扫码」的可操作提示
+_AUTH_HINTS = (
+    "invalid_token",
+    "authorization failed",
+    "authorization required",
+    "please log in again",
+    "usertoken 无效",
+    "token 失效",
+    "unauthorized",
+)
+TOKEN_EXPIRED_HINT = (
+    "deepseek-web 渠道账号已在 DeepSeek 侧登出（userToken 失效）："
+    "请到控制台「我的 DeepSeek」重新扫码登录后再试"
+)
+
+_LENGTH_HINTS = ("input_exceeds_limit", "内容超长", "content too long", "context length", "too many tokens")
+
+
+def is_length_error(message: str) -> bool:
+    """上游是否报「输入太长」，这类错误应该压缩上下文重试，而不是判定渠道故障。"""
+    low = (message or "").lower()
+    return any(h.lower() in low for h in _LENGTH_HINTS)
+
+
+# 按角色分段切开 prompt（System 内容里本身可能带空行，不能直接按 \n\n 切）
+_ROLE_SPLIT = re.compile(
+    r"\n\n(?=(?:System|Developer|User|Assistant|Assistant \(tool_call\)|Tool result):\n)"
+)
+_SHRINK_NOTE = "（上下文过长，已省略较早的中间内容）"
+
+
+def _clip_head(text: str, cap: int) -> str:
+    """系统提示超长时留头（身份/角色）留尾（工具与输出协议），中间省略。"""
+    if cap <= 0 or len(text) <= cap:
+        return text
+    mark = "\n\n（系统提示过长，中间已省略）\n\n"
+    if cap <= len(mark) + 40:
+        return text[: max(0, cap)]
+    keep_head = (cap - len(mark)) // 2
+    keep_tail = cap - len(mark) - keep_head
+    return text[:keep_head] + mark + text[-keep_tail:]
+
+
+def is_auth_error(message: str) -> bool:
+    """是否是「账号掉登录 / token 失效」这类需要重新扫码的错误。"""
+    low = (message or "").lower()
+    return any(h.lower() in low for h in _AUTH_HINTS)
+
+
+def shrink_prompt(prompt: str, limit: int) -> str:
+    """把超过 limit 的 prompt 压到上限内。
+
+    保留策略：当前这一问（最后一段）必须完整保留；System 段留头留尾（工具/输出协议通常在尾部）；
+    其余较早的历史从最近往前尽量保留。
+    """
+    if limit <= 0 or len(prompt) <= limit:
+        return prompt
+    segs = _ROLE_SPLIT.split(prompt)
+    head = ""
+    rest = segs
+    if segs and segs[0].startswith(("System:", "Developer:")):
+        head = segs[0]
+        rest = segs[1:]
+
+    # 1) 最后一段（当前提问）先占位，最多吃掉 1/3 上限
+    tail: list[str] = []
+    if rest:
+        last = rest[-1]
+        cap = max(200, limit // 3)
+        tail = [last if len(last) <= cap else last[:cap] + "…"]
+        rest = rest[:-1]
+
+    overhead = len(_SHRINK_NOTE) + 4 + sum(len(x) + 2 for x in tail)
+    budget = limit - overhead
+
+    # 2) System：有历史时最多占 60% 余量，避免把当前提问挤掉
+    if head:
+        head_cap = int(budget * 0.6) if rest else budget
+        head = _clip_head(head, head_cap)
+        budget -= len(head) + 2
+
+    # 3) 中间历史从最近往前塞
+    kept: list[str] = []
+    for block in reversed(rest):
+        if len(block) + 2 > budget:
+            break
+        kept.append(block)
+        budget -= len(block) + 2
+    kept.reverse()
+
+    parts = [p for p in [head, _SHRINK_NOTE if kept else "", *kept, *tail] if p]
+    return "\n\n".join(parts)
+
+
 # 注意：这是浏览器 localStorage 里 userToken 的接口；部分版本路径可能变化，故允许 config 覆盖
 USER_INFO_PATH = "/api/v0/users/current"
 
@@ -528,7 +631,14 @@ class DeepSeekWebAdapter(Adapter):
             prefer_continue=bool(extra.get("_tool_continuation")),
         )
         switches = self._resolve_switches(req.model, req.extra or {})
-        st = _StreamState()
+
+        # 网页端有输入长度上限：先按 max_prompt_chars 压缩一次，仍超长再降级到 8k 字符重试一次
+        limit = int(self.config.get("max_prompt_chars") or DEFAULT_MAX_PROMPT_CHARS)
+        prompts = [shrink_prompt(plan.prompt, limit)]
+        if len(prompts[0]) >= LENGTH_RETRY_CHARS:
+            smaller = shrink_prompt(plan.prompt, min(LENGTH_RETRY_CHARS, limit))
+            if len(smaller) < len(prompts[0]):
+                prompts.append(smaller)
 
         async with self._client() as client:
             try:
@@ -539,74 +649,28 @@ class DeepSeekWebAdapter(Adapter):
                     session_id = await self._create_session(client)
                     parent_message_id = None
 
-                pow_header = await self._pow_header(client, COMPLETION_PATH)
-                payload = {
-                    "chat_session_id": session_id,
-                    "parent_message_id": parent_message_id,
-                    "model_type": switches.get("model_type", "default"),
-                    "prompt": plan.prompt,
-                    "ref_file_ids": [],
-                    "thinking_enabled": bool(switches.get("thinking")),
-                    "search_enabled": bool(switches.get("search")),
-                    "action": None,
-                    "preempt": False,
-                }
-                headers = self._headers(stream=True, pow_header=pow_header, session_id=session_id)
-                async with client.stream(
-                    "POST", f"{self._base_url()}{COMPLETION_PATH}", json=payload, headers=headers
-                ) as resp:
-                    if resp.status_code >= 400:
-                        raw = (await resp.aread()).decode("utf-8", "replace")
-                        if resp.status_code == 401:
-                            raise AdapterError("deepseek-web: HTTP 401 userToken 无效或已过期")
-                        raise AdapterError(f"deepseek-web completion: HTTP {resp.status_code} {raw[:300]}")
-
-                    # 应用层错误有时以 HTTP 200 + application/json 返回（如 {"code":40003,"msg":"INVALID_TOKEN"}）
-                    ctype = (resp.headers.get("content-type") or "").lower()
-                    if "text/event-stream" not in ctype:
-                        raw = (await resp.aread()).decode("utf-8", "replace")
-                        try:
-                            body = json.loads(raw)
-                        except ValueError:
-                            body = None
-                        if isinstance(body, dict):
-                            err = extract_sse_error(body)
-                            if err:
-                                raise AdapterError(err)
-                        raise AdapterError(f"deepseek-web completion: 非 SSE 响应（content-type={ctype or '?'}）: {raw[:200]}")
-
-                    event_name: str | None = None
-                    data_lines: list[str] = []
-                    async for line in resp.aiter_lines():
-                        if line == "":
-                            # 一个 SSE 事件结束
-                            if data_lines:
-                                raw = "\n".join(data_lines)
-                                data_lines = []
-                                ev, ev_name = raw, event_name
-                                event_name = None
-                                deltas = self._handle_event(ev, ev_name, st)
-                                for d in deltas:
-                                    yield d
-                            event_name = None
-                            continue
-                        if line.startswith("event:"):
-                            event_name = line[6:].strip()
-                        elif line.startswith("data:"):
-                            data_lines.append(line[5:].lstrip())
-                    if data_lines:  # 流结束时最后一块没带空行
-                        for d in self._handle_event("\n".join(data_lines), event_name, st):
+                st = _StreamState()
+                emitted = False
+                for idx, prompt in enumerate(prompts):
+                    st = _StreamState()
+                    try:
+                        async for d in self._completion_stream(client, session_id, parent_message_id, prompt, switches, st):
+                            emitted = True
                             yield d
-                    # 空流保护：上游可能是"假成功"（token 失效/被风控/版本过低 toast），不能当正常回复返回空内容
-                    if not st.content_parts and not st.reasoning_parts:
-                        raise AdapterError(
-                            "deepseek-web 上游返回空响应（无任何正文/思考增量）：user_token 可能已失效或被风控；"
-                            "请重新登录 chat.deepseek.com 更新渠道 user_token 后再试"
+                        break
+                    except AdapterError as e:
+                        if emitted or idx == len(prompts) - 1 or not is_length_error(str(e)):
+                            raise
+                        log.warning(
+                            "deepseek-web 上游报内容超长（本次 %s 字符），压缩到 %s 字符后重试",
+                            len(prompt), len(prompts[idx + 1]),
                         )
-            except Exception:
+            except Exception as e:
                 # 续用的远端会话可能已被网页端清理/过期：丢掉记录，下次请求自动新建
                 if plan.reuse:
                     self.store.drop(plan.record.fingerprint)
+                if isinstance(e, AdapterError) and is_auth_error(str(e)) and TOKEN_EXPIRED_HINT not in str(e):
+                    raise AdapterError(f"{TOKEN_EXPIRED_HINT}；上游原始信息：{e}") from e
                 raise
 
         assistant_text = "".join(st.content_parts)
@@ -621,8 +685,82 @@ class DeepSeekWebAdapter(Adapter):
             usage = {"prompt_tokens": 0, "completion_tokens": st.tokens, "total_tokens": st.tokens}
         yield Delta(finish_reason="stop", usage=usage)
 
+    async def _completion_stream(
+        self,
+        client: httpx.AsyncClient,
+        session_id: str,
+        parent_message_id: Any,
+        prompt: str,
+        switches: dict[str, Any],
+        st: _StreamState,
+    ) -> AsyncIterator[Delta]:
+        """发一轮 completion 并解析 SSE（不含会话语义，便于超长时换更短的 prompt 重试）。"""
+        pow_header = await self._pow_header(client, COMPLETION_PATH)
+        payload = {
+            "chat_session_id": session_id,
+            "parent_message_id": parent_message_id,
+            "model_type": switches.get("model_type", "default"),
+            "prompt": prompt,
+            "ref_file_ids": [],
+            "thinking_enabled": bool(switches.get("thinking")),
+            "search_enabled": bool(switches.get("search")),
+            "action": None,
+            "preempt": False,
+        }
+        headers = self._headers(stream=True, pow_header=pow_header, session_id=session_id)
+        async with client.stream(
+            "POST", f"{self._base_url()}{COMPLETION_PATH}", json=payload, headers=headers
+        ) as resp:
+            if resp.status_code >= 400:
+                raw = (await resp.aread()).decode("utf-8", "replace")
+                if resp.status_code == 401:
+                    raise AdapterError("deepseek-web: HTTP 401 userToken 无效或已过期")
+                raise AdapterError(f"deepseek-web completion: HTTP {resp.status_code} {raw[:300]}")
+
+            # 应用层错误有时以 HTTP 200 + application/json 返回（如 {"code":40003,"msg":"INVALID_TOKEN"}）
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "text/event-stream" not in ctype:
+                raw = (await resp.aread()).decode("utf-8", "replace")
+                try:
+                    body = json.loads(raw)
+                except ValueError:
+                    body = None
+                if isinstance(body, dict):
+                    err = extract_sse_error(body)
+                    if err:
+                        raise AdapterError(f"{err}（本次 prompt {len(prompt)} 字符）" if is_length_error(err) else err)
+                raise AdapterError(f"deepseek-web completion: 非 SSE 响应（content-type={ctype or '?'}）: {raw[:200]}")
+
+            event_name: str | None = None
+            data_lines: list[str] = []
+            async for line in resp.aiter_lines():
+                if line == "":
+                    # 一个 SSE 事件结束
+                    if data_lines:
+                        raw = "\n".join(data_lines)
+                        data_lines = []
+                        ev, ev_name = raw, event_name
+                        event_name = None
+                        for d in self._handle_event(ev, ev_name, st, len(prompt)):
+                            yield d
+                    event_name = None
+                    continue
+                if line.startswith("event:"):
+                    event_name = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip())
+            if data_lines:  # 流结束时最后一块没带空行
+                for d in self._handle_event("\n".join(data_lines), event_name, st, len(prompt)):
+                    yield d
+            # 空流保护：上游可能是"假成功"（token 失效/被风控/版本过低 toast），不能当正常回复返回空内容
+            if not st.content_parts and not st.reasoning_parts:
+                raise AdapterError(
+                    "deepseek-web 上游返回空响应（无任何正文/思考增量）：user_token 可能已失效或被风控；"
+                    "请重新登录 chat.deepseek.com 更新渠道 user_token 后再试"
+                )
+
     @staticmethod
-    def _handle_event(raw: str, event_name: str | None, st: _StreamState) -> list[Delta]:
+    def _handle_event(raw: str, event_name: str | None, st: _StreamState, prompt_chars: int = 0) -> list[Delta]:
         text = raw.strip()
         if not text or text == "[DONE]":
             return []
@@ -634,6 +772,8 @@ class DeepSeekWebAdapter(Adapter):
             return []
         err = extract_sse_error(data)
         if err:
+            if is_length_error(err):
+                raise AdapterError(f"{err}（本次 prompt {prompt_chars} 字符）")
             raise AdapterError(err)
         if event_name == "ready":
             if data.get("response_message_id") is not None:

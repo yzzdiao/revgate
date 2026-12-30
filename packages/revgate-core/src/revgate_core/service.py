@@ -27,6 +27,21 @@ from .toolcall import build_emulated_request, emulate_tool_calls
 
 log = logging.getLogger("revgate.service")
 
+# 这些错误是「请求内容本身有问题」，不应计入渠道失败次数
+_CLIENT_SIDE_HINTS = (
+    "input_exceeds_limit",
+    "内容超长",
+    "context length",
+    "too many tokens",
+    "maximum context",
+    "prompt is too long",
+)
+
+
+def is_client_side_error(message: str) -> bool:
+    low = (message or "").lower()
+    return any(h.lower() in low for h in _CLIENT_SIDE_HINTS)
+
 
 class AuthError(Exception):
     """API Key 无效或已禁用。"""
@@ -241,7 +256,8 @@ class GatewayService:
                 emulate = needs_functions and not adapter.function_call_supported()
                 if emulate:
                     # 上游没有 tools 协议：把 tools 编译成系统提示，回复里的 <tool_call> 再解析回标准 tool_calls
-                    effective_req = build_emulated_request(effective_req)
+                    compact = (adapter.config or {}).get("tool_instructions") != "full"
+                    effective_req = build_emulated_request(effective_req, compact=compact)
                 agen = adapter.chat(effective_req).__aiter__()
                 if emulate:
                     agen = emulate_tool_calls(agen).__aiter__()
@@ -273,7 +289,9 @@ class GatewayService:
                 last_err = e
                 msg = str(e) or e.__class__.__name__
                 log.warning("channel %s(%s) failed: %s", channel.name, channel.type, msg)
-                await self._mark_failure(channel.id, msg)
+                # 请求本身太长属于客户端问题，不能算渠道故障（否则会把健康渠道摘掉）
+                if not is_client_side_error(msg):
+                    await self._mark_failure(channel.id, msg)
                 await self._write_log(key, channel, req, "error", started, msg, usage)
                 if got_first:
                     # 已经吐过内容，无法无感切渠道，直接抛给上层终止

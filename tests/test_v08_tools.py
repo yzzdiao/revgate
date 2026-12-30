@@ -37,6 +37,57 @@ async def _stream(chunks):
 
 
 @pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_length_error_retries_with_shorter_prompt():
+    """上游回 input_exceeds_limit 时，适配器应自动用更短的 prompt 重试一次。"""
+    import httpx
+
+    from revgate_adapters.deepseek_web import DeepSeekWebAdapter
+
+    calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/chat_session/create"):
+            return httpx.Response(200, json={"code": 0, "data": {"biz_code": 0, "biz_data": {"chat_session": {"id": "s1"}}}})
+        if path.endswith("/create_pow_challenge"):
+            return httpx.Response(200, json={"code": 0, "data": {"biz_code": 0, "biz_data": {"challenge": {"algorithm": "x", "challenge": "c", "salt": "s", "signature": "sig", "difficulty": 1}}}})
+        body = json.loads(request.content.decode())
+        calls.append(body)
+        if len(body["prompt"]) > 9000:
+            return httpx.Response(
+                200,
+                json={"code": 40003, "msg": "内容超长，请删减后再试 (input_exceeds_limit)"},
+                headers={"content-type": "application/json"},
+            )
+        sse = (
+            'event: ready\ndata: {"response_message_id": 1}\n\n'
+            'event: update\ndata: {"v": {"response": {"fragments": [{"type": "RESPONSE", "content": "好"}], "accumulated_token_usage": 3}}}\n\n'
+            'event: close\ndata: {}\n\n'
+        )
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    adapter = DeepSeekWebAdapter(
+        {
+            "user_token": "tok",
+            "pow_wasm": "/nonexistent/sha3_wasm_bg.wasm",
+            "_pow_solver": lambda challenge: 1,
+            "_transport": httpx.MockTransport(handler),
+            # 先按大上限原样发（模拟「客户端请求本身超长」），上游报超长后再自动降级重试
+            "max_prompt_chars": 10**7,
+        }
+    )
+    huge = "System:\n" + ("很长" * 5000) + "\n\nUser:\n现在几点"
+    req = ChatRequest(model="web-deepseek", messages=[{"role": "user", "content": huge}])
+
+    got = [d async for d in adapter.chat(req)]
+    contents = "".join(d.content or "" for d in got)
+    assert contents == "好"
+    assert len(calls) >= 2
+    assert len(calls[-1]["prompt"]) < len(calls[0]["prompt"])
+    assert len(calls[-1]["prompt"]) <= 9000  # 降级重试确实用了压缩版 prompt
+
+
 async def test_parser_handles_marker_split_across_chunks():
     chunks = ["你好", "<tool_", 'call>{"name": "get_weather",', ' "arguments": {"city": "南京"}}', TOOL_CALL_CLOSE]
     out = await _collect(emulate_tool_calls(_stream(chunks)))
@@ -74,6 +125,95 @@ async def test_parser_tolerates_missing_closing_tag():
 async def test_parser_keeps_unparsable_block_as_text():
     out = await _collect(emulate_tool_calls(_stream(["<tool_call>不是 JSON</tool_call>"])))
     assert "".join(d.content or "" for d in out if d.content) == "<tool_call>不是 JSON</tool_call>"
+
+
+def test_compact_tool_instructions_shrink_size():
+    """紧凑模式：只写函数签名 + 截断描述，体积应远小于完整 JSON Schema。"""
+    big_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": f"tool_{i}",
+                "description": "很长的工具说明" * 40,
+                "parameters": {
+                    "type": "object",
+                    "properties": {f"p{j}": {"type": "string", "description": "d" * 100} for j in range(20)},
+                    "required": ["p0"],
+                },
+            },
+        }
+        for i in range(30)
+    ]
+    compact = build_tool_instructions(big_tools, None, compact=True)
+    full = build_tool_instructions(big_tools, None, compact=False, max_chars=10**9)
+    assert len(compact) < 12000  # 有总预算
+    assert len(compact) * 3 < len(full)
+    assert "tool_0(p0:string, p1?:string" in compact
+    tight = build_tool_instructions(big_tools, None, compact=True, max_chars=1500)
+    assert "省略" in tight  # 超出预算的工具只留名字
+
+    # tool_choice=required / 指定函数都会写进提示
+    assert "本轮必须调用一个工具" in build_tool_instructions(TOOLS, None, "required")
+    assert "只能调用工具 get_weather" in build_tool_instructions(
+        TOOLS, None, {"type": "function", "function": {"name": "get_weather"}}
+    )
+    assert build_tool_instructions(TOOLS, None, "none") == ""
+
+
+def test_shrink_prompt_keeps_system_and_recent_turns():
+    from revgate_adapters.deepseek_web import shrink_prompt
+
+    long_prompt = "System:\n你是助手\n\n" + "\n\n".join(f"User:\n第{i}问" for i in range(2000))
+    shrunk = shrink_prompt(long_prompt, 2000)
+    assert len(shrunk) <= 2000
+    assert shrunk.startswith("System:")
+    assert "省略" in shrunk
+    assert "第1999问" in shrunk  # 最近的上下文保留
+    assert shrink_prompt("短内容", 1000) == "短内容"
+
+
+@pytest.mark.asyncio
+async def test_token_expired_turns_into_actionable_error():
+    import httpx
+
+    from revgate_adapters.deepseek_web import DeepSeekWebAdapter
+    from revgate_core.adapter import AdapterError
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"code": 40003, "msg": "INVALID_TOKEN", "data": None}
+        )
+
+    adapter = DeepSeekWebAdapter(
+        {
+            "user_token": "tok",
+            "pow_wasm": "/nonexistent/sha3_wasm_bg.wasm",
+            "_pow_solver": lambda challenge: 1,
+            "_transport": httpx.MockTransport(handler),
+        }
+    )
+    req = ChatRequest(model="web-deepseek", messages=[{"role": "user", "content": "hi"}])
+    with pytest.raises(AdapterError) as ei:
+        async for _ in adapter.chat(req):
+            pass
+    assert "重新扫码登录" in str(ei.value)
+
+
+def test_auth_error_gets_actionable_hint():
+    from revgate_adapters.deepseek_web import TOKEN_EXPIRED_HINT, is_auth_error
+
+    assert is_auth_error("code=40003 msg=INVALID_TOKEN")
+    assert is_auth_error("Authorization Failed")
+    assert not is_auth_error("内容超长 (input_exceeds_limit)")
+    assert "重新扫码登录" in TOKEN_EXPIRED_HINT
+
+
+def test_length_error_is_not_channel_failure():
+    from revgate_core.service import is_client_side_error
+
+    assert is_client_side_error("deepseek-web 上游错误: 内容超长，请删减后再试 (input_exceeds_limit)")
+    assert is_client_side_error("This model's maximum context length is 65536 tokens")
+    assert not is_client_side_error("HTTP 401 userToken 无效")
 
 
 def test_build_instructions_and_flatten_tool_messages():

@@ -57,47 +57,94 @@ def _tool_specs(tools: list | None, functions: list | None) -> list[dict]:
     return specs
 
 
-def build_tool_instructions(tools: list | None, functions: list | None, tool_choice: Any = None, names: list[str] | None = None) -> str:
-    """把工具定义编译成一段系统提示。"""
+def _compact_params(params: Any, max_items: int = 12) -> str:
+    """把 JSON Schema 参数压成 a:string, b?:integer 这种紧凑签名。"""
+    if not isinstance(params, dict):
+        return ""
+    props = params.get("properties")
+    if not isinstance(props, dict):
+        return ""
+    required = set(params.get("required") or []) if isinstance(params.get("required"), list) else set()
+    parts: list[str] = []
+    for name, spec in list(props.items())[:max_items]:
+        typ = ""
+        if isinstance(spec, dict):
+            typ = str(spec.get("type") or ("enum" if spec.get("enum") else ""))
+            if spec.get("items") and isinstance(spec["items"], dict):
+                typ = f"array<{spec['items'].get('type') or 'any'}>"
+        parts.append(f"{name}{'' if name in required else '?'}:{typ or 'any'}")
+    if len(props) > max_items:
+        parts.append(f"...共 {len(props)} 个参数")
+    return ", ".join(parts)
+
+
+def build_tool_instructions(
+    tools: list | None,
+    functions: list | None,
+    tool_choice: Any = None,
+    names: list[str] | None = None,
+    *,
+    compact: bool = True,
+    max_chars: int = 12000,
+) -> str:
+    """把工具定义编译成一段系统提示。
+
+    ``compact=True``（默认）只写「函数签名 + 截断描述」，比整份 JSON Schema 小一个数量级，
+    避免把网页版的输入长度顶爆；``max_chars`` 是工具区总预算，超出的工具只留名字。
+    """
     specs = _tool_specs(tools, functions)
     if names:
         want = set(names)
         specs = [s for s in specs if s.get("name") in want] or specs
     if not specs:
         return ""
-    lines = [
+    head = [
         "# 工具调用协议",
         "你可以使用下面列出的工具。需要调用工具时，只输出一个工具调用块，不要附加任何解释文字：",
         f'{TOOL_CALL_OPEN}{{"name": "工具名", "arguments": {{...}}}}{TOOL_CALL_CLOSE}',
         "",
         "可用工具：",
     ]
+    body: list[str] = []
+    skipped: list[str] = []
+    used = sum(len(x) + 1 for x in head)
     for s in specs:
         desc = str(s.get("description") or "").strip().replace("\n", " ")
-        params = s.get("parameters") or s.get("input_schema") or {"type": "object", "properties": {}}
-        try:
-            params_text = json.dumps(params, ensure_ascii=False)
-        except (TypeError, ValueError):
-            params_text = '{"type": "object", "properties": {}}'
-        lines.append(f"- {s['name']}: {desc}")
-        lines.append(f"  参数 JSON Schema: {params_text}")
-    lines += [
+        if compact:
+            desc = desc[:160]
+            sig = _compact_params(s.get("parameters") or s.get("input_schema"))
+            line = f"- {s['name']}({sig}): {desc}" if sig else f"- {s['name']}: {desc}"
+        else:
+            params = s.get("parameters") or s.get("input_schema") or {"type": "object", "properties": {}}
+            try:
+                params_text = json.dumps(params, ensure_ascii=False)
+            except (TypeError, ValueError):
+                params_text = '{"type": "object", "properties": {}}'
+            line = f"- {s['name']}: {desc}\n  参数 JSON Schema: {params_text}"
+        if used + len(line) > max_chars and body:
+            skipped.append(s["name"])
+            continue
+        body.append(line)
+        used += len(line) + 1
+    tail = [
         "",
         "规则：",
-        "1. 参数必须是合法 JSON 对象，字段名与 schema 一致；",
+        "1. 参数必须是合法 JSON 对象，字段名与上面的签名一致；",
         "2. 每一轮最多调用一个工具，调用完等工具结果再继续；",
         "3. 不需要工具时正常用自然语言回答，不要输出工具调用块；",
     ]
     choice = tool_choice
     if isinstance(choice, str) and choice == "required":
-        lines.append("4. 本轮必须调用一个工具。")
+        tail.append("4. 本轮必须调用一个工具。")
     elif isinstance(choice, str) and choice == "none":
         return ""
     elif isinstance(choice, dict):
         fn = choice.get("function") if isinstance(choice.get("function"), dict) else {}
         if fn.get("name"):
-            lines.append(f"4. 本轮只能调用工具 {fn['name']}。")
-    return "\n".join(lines)
+            tail.append(f"4. 本轮只能调用工具 {fn['name']}。")
+    if skipped:
+        tail.append(f"（另有 {len(skipped)} 个工具因篇幅省略：{'、'.join(skipped[:20])}）")
+    return "\n".join(head + body + tail)
 
 
 def flatten_messages_for_emulation(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -135,7 +182,7 @@ def _append_system(messages: list[dict[str, Any]], instruction: str) -> list[dic
     return msgs
 
 
-def build_emulated_request(req: ChatRequest, names: list[str] | None = None) -> ChatRequest:
+def build_emulated_request(req: ChatRequest, names: list[str] | None = None, *, compact: bool = True) -> ChatRequest:
     """构造给「不支持 tools」的适配器用的等效请求：tools 编译成提示，其余字段原样保留。"""
     tools = req.extra.get("tools")
     functions = req.extra.get("functions")
@@ -143,7 +190,7 @@ def build_emulated_request(req: ChatRequest, names: list[str] | None = None) -> 
     if isinstance(choice, str) and choice == "none":
         instruction = ""
     else:
-        instruction = build_tool_instructions(tools, functions, choice, names)
+        instruction = build_tool_instructions(tools, functions, choice, names, compact=compact)
     messages = flatten_messages_for_emulation(req.messages)
     if instruction:
         messages = _append_system(messages, instruction)
