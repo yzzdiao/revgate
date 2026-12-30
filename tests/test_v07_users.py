@@ -164,3 +164,13 @@ def test_admin_role_account_can_login_and_use_admin_api_with_cookie(app, client,
     login = client.post("/api/auth/login", json={"username": "boss", "password": "password123"})
     assert login.json()["role"] == "admin"
     assert client.get("/admin/api/overview").status_code == 200
+
+
+def test_login_alias_under_admin_prefix(app, client):
+    """旧缓存页面可能把登录请求发到 /admin/api/auth/*；别名必须可用（不再 404 Not Found）。"""
+    r = client.post("/admin/api/auth/register", json={"username": "alias-user", "password": "password123"})
+    assert r.status_code == 200, r.text
+    c2 = TestClient(app)
+    r = c2.post("/admin/api/auth/login", json={"username": "alias-user", "password": "password123"})
+    assert r.status_code == 200 and r.json()["username"] == "alias-user"
+    assert c2.get("/api/me").status_code == 200

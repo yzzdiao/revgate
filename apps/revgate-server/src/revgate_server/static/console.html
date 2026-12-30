@@ -446,18 +446,32 @@ $("authForm").addEventListener("submit", async (e) => {
       const username = $("authUser").value.trim();
       const password = $("authPass").value;
       if (!username || !password) throw new Error("请填写用户名和密码");
-      const r = await api("/auth/" + AUTH_MODE, { method: "POST", body: JSON.stringify({ username, password }) });
-      MODE = r.role === "admin" ? "admin_session" : "user";
+      // 账号登录/注册固定走 /api（清理上一次会话残留的 admin 状态，避免打到 /admin/api 上 404）
+      MODE = null; TOKEN = "";
+      localStorage.removeItem("revgate_admin_token");
+      const res = await fetch("/api/auth/" + AUTH_MODE, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ username, password }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const d = data.detail;
+        throw new Error(typeof d === "string" ? d : `登录失败（${res.status}）`);
+      }
+      MODE = data.role === "admin" ? "admin_session" : "user";
       await enterApp();
     }
   } catch (err) {
     errEl.textContent = err.message || String(err);
     errEl.classList.remove("hidden");
-    if (MODE === "admin") { MODE = null; }
+      MODE = null;
   } finally { btn.disabled = false; }
 });
 
 function showAuth() {
+  MODE = null; ME = null;
   $("authView").classList.remove("hidden");
   $("appView").classList.add("hidden");
 }
