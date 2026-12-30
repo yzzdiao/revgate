@@ -1,5 +1,15 @@
 # 变更日志
 
+## v0.8.6
+
+DeepSeek 密码登录改走**真实浏览器会话**（修复 `RISK_DEVICE_DETECTED` / 短信二次验证绑定不了）：
+
+- 原因：v0.8.5 用 iOS 登录接口 `/api/v0/users/login` 带随机 device_id 提交账密，DeepSeek 风控直接返回 `RISK_DEVICE_DETECTED`；网页端同类新设备密码登录则触发 `MFA_VERIFICATION_CODE_REQUIRED`（短信验证码）；
+- 新增 `revgate_server.deepseek_browser`（Playwright headless Chromium）：打开 chat.deepseek.com/sign_in → 点「密码登录」→ 填账号密码 → 识别 MFA → 点「发送验证码」→ 填 6 位验证码 → 读 `localStorage.userToken` → 导出 storage_state（cookies + localStorage）；
+- `/api/me/deepseek/login`（账号密码方式）改为浏览器登录：若被要求短信验证返回 `{ok:false, need_mfa:true, session_id, account_hint}`；新增 `POST /api/me/deepseek/login/mfa`（提交验证码完成绑定）与 `POST /api/me/deepseek/login/mfa/resend`（重发验证码）；登录会话保留 10 分钟，按用户隔离，内存中保留无头浏览器；
+- 绑定成功后把浏览器 storage_state 存到数据目录 `ds_states/channel_<id>.json`（0600）；**自动续期**改用浏览器：`refresh_with_state`（带存档重开站点）→ `login_with_password`（浏览器密码重登，若还要短信验证则把渠道错误提示为「请到控制台重新登录一次」）→ iOS 接口兜底；
+- 控制台方式二「账号密码登录」新增短信验证码输入框 +「重新发送」按钮，两步完成绑定；
+- 测试 130 个全绿（新增 MFA 流程绑定 + 浏览器会话存档续期 2 个用例，更新旧绑定/续期用例）。
 ## v0.8.5
 
 绑定 DeepSeek 的「账号密码登录」支持手机号（原先只认邮箱）——DeepSeek 很多账号是手机号 + 短信验证码 / 微信扫码注册的，可能从没设过密码：

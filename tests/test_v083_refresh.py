@@ -213,13 +213,29 @@ def test_bind_with_password_saves_encrypted_credentials_and_masks_them(client, m
 
     _login_user(client)
 
-    async def fake_login(email, password):
-        return "tok-from-password"
+    class _FakeEngine:
+        pass
+
+    async def fake_launch():
+        return _FakeEngine()
+
+    async def fake_submit(engine, account, password):
+        assert account == "ds@example.com" and password == "ds-secret"
+        return {"status": "ok", "token": "tok-from-password"}
+
+    async def fake_close(engine):
+        return None
+
+    async def fake_state(engine):
+        return {"cookies": [], "origins": []}
 
     async def fake_validate(token):
         return None
 
-    monkeypatch.setattr(routes_user, "deepseek_password_login", fake_login)
+    monkeypatch.setattr(routes_user.dsb, "launch_login_page", fake_launch)
+    monkeypatch.setattr(routes_user.dsb, "submit_password", fake_submit)
+    monkeypatch.setattr(routes_user.dsb, "close_engine", fake_close)
+    monkeypatch.setattr(routes_user.dsb, "get_storage_state", fake_state)
     monkeypatch.setattr(routes_user, "deepseek_validate_token", fake_validate)
     r = client.post("/api/me/deepseek/login", json={"email": "ds@example.com", "password": "ds-secret"})
     assert r.status_code == 200, r.text
@@ -332,3 +348,125 @@ async def test_password_login_wrong_password_gives_set_password_guide(monkeypatc
         await deepseek_auth.deepseek_password_login("13800138000", "wrong")
     msg = str(ei.value)
     assert "忘记密码" in msg and "忘记密码" in msg and ei.value.status == 400
+
+
+def test_bind_with_password_mfa_flow_and_state_saved(client, monkeypatch):
+    """密码登录被 DeepSeek 要求短信二次验证：先返回 need_mfa + session_id，验证码通过后绑定成功并保存浏览器会话存档。"""
+    from revgate_server import routes_user
+
+    _login_user(client) if False else None
+    c = client
+    c.post("/api/auth/register", json={"username": "mfauser1", "email": "mfauser1@example.com", "password": "password123"})
+    cid, code = _captcha(c)
+    c.post("/api/auth/login", json={"username": "mfauser1", "password": "password123", "captcha_id": cid, "captcha_code": code})
+
+    class _FakeEngine:
+        pass
+
+    calls = {"sent": 0}
+
+    async def fake_launch():
+        return _FakeEngine()
+
+    async def fake_submit(engine, account, password):
+        return {"status": "mfa"}
+
+    async def fake_send(engine):
+        calls["sent"] += 1
+        return {"ok": True, "message": "ok"}
+
+    async def fake_verify(engine, code):
+        if code != "123456":
+            return {"status": "error", "message": "验证码错误"}
+        return {"status": "ok", "token": "tok-after-mfa"}
+
+    async def fake_close(engine):
+        return None
+
+    async def fake_state(engine):
+        return {"cookies": [{"name": "x"}], "origins": []}
+
+    monkeypatch.setattr(routes_user.dsb, "launch_login_page", fake_launch)
+    monkeypatch.setattr(routes_user.dsb, "submit_password", fake_submit)
+    monkeypatch.setattr(routes_user.dsb, "send_mfa_code", fake_send)
+    monkeypatch.setattr(routes_user.dsb, "verify_mfa_code", fake_verify)
+    monkeypatch.setattr(routes_user.dsb, "close_engine", fake_close)
+    monkeypatch.setattr(routes_user.dsb, "get_storage_state", fake_state)
+
+    r = c.post("/api/me/deepseek/login", json={"account": "17398373128", "password": "pw-1"})
+    assert r.status_code == 200, r.text
+    b = r.json()
+    assert b["ok"] is False and b["need_mfa"] is True and b["session_id"]
+    assert b["account_hint"] == "+86 173****3128"
+    assert calls["sent"] == 1
+    sid = b["session_id"]
+
+    # 重发验证码
+    rr = c.post("/api/me/deepseek/login/mfa/resend", json={"session_id": sid})
+    assert rr.status_code == 200 and calls["sent"] == 2
+
+    # 错验证码：400，会话保留
+    bad = c.post("/api/me/deepseek/login/mfa", json={"session_id": sid, "code": "000000"})
+    assert bad.status_code == 400
+    assert sid in routes_user._PWD_SESSIONS
+
+    # 正确验证码：绑定成功
+    ok = c.post("/api/me/deepseek/login/mfa", json={"session_id": sid, "code": "123456"})
+    assert ok.status_code == 200, ok.text
+    out = ok.json()
+    assert out["ok"] is True and out["method"] == "password"
+    assert out["channel"]["auto_refresh"] is True
+    assert out["channel"]["config"]["login_account"] == "17398373128"
+    assert sid not in routes_user._PWD_SESSIONS
+
+    # 会话存档落盘
+    from revgate_server.deepseek_auth import load_state_file
+    st = load_state_file(c.app.state.config, out["channel"]["id"])
+    assert st and st["cookies"][0]["name"] == "x"
+
+    # 会话用完即弃：再提交同 sid → 404
+    again = c.post("/api/me/deepseek/login/mfa", json={"session_id": sid, "code": "123456"})
+    assert again.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_refresher_prefers_browser_session_state(tmp_path, monkeypatch):
+    """有浏览器会话存档时，先带存档刷新，拿到新 token 就写回，不再调账密登录接口。"""
+    from revgate_core import AppConfig, Channel, Database, DatabaseConfig
+    from revgate_server import deepseek_auth
+    from revgate_server.deepseek_auth import DeepSeekTokenRefresher, encrypt_password, load_secret_key, save_state_file
+
+    cfg = AppConfig(database=DatabaseConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'r2.db'}"), watchdog={"enabled": False})
+    db = Database(cfg.database.url)
+    await db.init()
+    key = load_secret_key(cfg)
+    async with db.session() as s:
+        ch = Channel(
+            name="ds2",
+            type="deepseek-web",
+            config=json.dumps({"user_token": "old-t", "login_account": "17398373128", "login_password": encrypt_password("pw", key)}),
+            models='["web-deepseek"]',
+            healthy=False,
+        )
+        s.add(ch)
+        await s.commit()
+        cid = ch.id
+    save_state_file(cfg, cid, {"cookies": [{"name": "a"}], "origins": []})
+
+    async def fake_refresh_with_state(state, old_token):
+        assert state and old_token == "old-t"
+        return "new-t-from-browser", "ok"
+
+    async def boom(*a, **k):
+        raise AssertionError("不应回退到账密登录")
+
+    monkeypatch.setattr(deepseek_auth.deepseek_browser, "refresh_with_state", fake_refresh_with_state)
+    monkeypatch.setattr(deepseek_auth.deepseek_browser, "login_with_password", boom)
+    monkeypatch.setattr(deepseek_auth, "deepseek_password_login", boom)
+
+    ok, msg = await DeepSeekTokenRefresher(db, key, config=cfg, min_interval=0).refresh(cid)
+    assert ok is True
+    async with db.session() as s:
+        ch = await s.get(Channel, cid)
+        assert json.loads(ch.config)["user_token"] == "new-t-from-browser"
+        assert ch.healthy is True

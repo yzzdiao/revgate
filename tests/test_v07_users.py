@@ -119,12 +119,27 @@ def test_bind_deepseek_with_pasted_token_creates_owned_channel(app, client, admi
     async def _ok_token(token: str):
         return None if token == "good-token" else "userToken 无效或已失效"
 
-    async def _pw_login(email: str, password: str):
-        assert email == "me@example.com" and password == "secret-pass"
-        return "good-token"
+    async def _pw_login(engine, account: str, password: str):
+        assert account == "me@example.com" and password == "secret-pass"
+        return {"status": "ok", "token": "good-token"}
+
+    class _FakeEngine:
+        pass
+
+    async def _launch():
+        return _FakeEngine()
+
+    async def _close(engine):
+        return None
+
+    async def _state(engine):
+        return {"cookies": [], "origins": []}
 
     monkeypatch.setattr(routes_user, "deepseek_validate_token", _ok_token)
-    monkeypatch.setattr(routes_user, "deepseek_password_login", _pw_login)
+    monkeypatch.setattr(routes_user.dsb, "launch_login_page", _launch)
+    monkeypatch.setattr(routes_user.dsb, "submit_password", _pw_login)
+    monkeypatch.setattr(routes_user.dsb, "close_engine", _close)
+    monkeypatch.setattr(routes_user.dsb, "get_storage_state", _state)
 
     _register(client, "carol")
     # 无效 token 拒绝

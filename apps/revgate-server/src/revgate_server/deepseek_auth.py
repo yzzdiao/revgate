@@ -22,6 +22,8 @@ from sqlalchemy import select
 from revgate_core import Channel, Database, secretbox
 from revgate_core.models import utcnow
 
+from . import deepseek_browser
+
 log = logging.getLogger("revgate.deepseek_auth")
 
 _IOS_UAS = [
@@ -176,6 +178,40 @@ def encrypt_password(password: str, key: bytes) -> str:
     return secretbox.encrypt_text(password, key)
 
 
+# ---------------------------------------------------------------------------
+# 浏览器会话存档（cookies + localStorage）：密码登录成功后存一份，续期时带上
+# ---------------------------------------------------------------------------
+
+def state_dir(cfg) -> Path:
+    d = _sqlite_path(cfg).parent / "ds_states"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def state_path(cfg, channel_id: int) -> Path:
+    return state_dir(cfg) / f"channel_{channel_id}.json"
+
+
+def save_state_file(cfg, channel_id: int, state: dict) -> None:
+    if not state:
+        return
+    try:
+        p = state_path(cfg, channel_id)
+        p.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        os.chmod(p, 0o600)
+    except OSError as e:  # noqa: BLE001
+        log.warning("保存 DeepSeek 浏览器会话失败 channel=%s: %s", channel_id, e)
+
+
+def load_state_file(cfg, channel_id: int) -> dict | None:
+    if cfg is None:
+        return None
+    try:
+        return json.loads(state_path(cfg, channel_id).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def decrypt_password(blob: str, key: bytes) -> str | None:
     return secretbox.decrypt_text(blob, key)
 
@@ -192,9 +228,10 @@ class DeepSeekTokenRefresher:
     - 返回 (ok, message)：no_credentials / 登录失败原因 都放进 message 里。
     """
 
-    def __init__(self, db: Database, key: bytes, *, min_interval: float = 60.0):
+    def __init__(self, db: Database, key: bytes, *, config=None, min_interval: float = 60.0):
         self.db = db
         self.key = key
+        self.config = config
         self.min_interval = min_interval
         self._locks: dict[int, asyncio.Lock] = {}
         self._last_ok: dict[int, float] = {}
@@ -239,6 +276,38 @@ class DeepSeekTokenRefresher:
             if not password:
                 await self._record_error(channel_id, "保存的 DeepSeek 密码无法解密（加密密钥可能变了），请重新绑定邮箱密码")
                 return False, "decrypt_failed"
+            old_token = str(cfg.get("user_token") or "")
+            state = load_state_file(self.config, channel_id)
+
+            # 1) 带保存的浏览器会话重新打开站点：同设备可能直接给出新 token
+            if state:
+                try:
+                    tok, why = await deepseek_browser.refresh_with_state(state, old_token)
+                except Exception as e:  # noqa: BLE001
+                    tok, why = None, str(e)
+                if tok:
+                    await self._save_token(channel_id, tok)
+                    self._last_ok[channel_id] = time.monotonic()
+                    log.info("deepseek 自动续期成功（浏览器会话） channel=%s", channel_id)
+                    return True, "refreshed"
+
+            # 2) 用保存的账密在浏览器里重新登录（有时会要短信验证 → 需要用户回来点一次）
+            try:
+                res = await deepseek_browser.login_with_password(state, account, password)
+            except Exception as e:  # noqa: BLE001
+                res = {"status": "error", "message": f"浏览器登录异常: {e}"}
+            if res.get("status") == "ok" and res.get("token"):
+                await self._save_token(channel_id, res["token"])
+                if res.get("state"):
+                    save_state_file(self.config, channel_id, res["state"])
+                self._last_ok[channel_id] = time.monotonic()
+                log.info("deepseek 自动续期成功（浏览器密码登录） channel=%s", channel_id)
+                return True, "refreshed"
+            if res.get("status") == "mfa":
+                await self._record_error(channel_id, "自动续期需要短信验证码：请到控制台「我的 DeepSeek」重新登录一次")
+                return False, "mfa_required"
+
+            # 3) 兜底：iOS 登录接口（随机 device_id 可能被风控 RISK_DEVICE_DETECTED）
             try:
                 token = await deepseek_password_login(account, password)
             except DeepSeekLoginError as e:
@@ -246,28 +315,29 @@ class DeepSeekTokenRefresher:
                 log.warning("deepseek 自动续期失败 channel=%s: %s", channel_id, msg)
                 await self._record_error(channel_id, f"自动续期失败：{msg}")
                 return False, msg
-            err = await deepseek_validate_token(token)
-            if err:
-                await self._record_error(channel_id, f"自动续期失败：{err}")
-                return False, err
-            async with self.db.session() as s:
-                ch = await s.get(Channel, channel_id)
-                if ch is None:
-                    return False, "channel not found"
-                try:
-                    cur = json.loads(ch.config or "{}")
-                except ValueError:
-                    cur = {}
-                cur["user_token"] = token
-                ch.config = json.dumps(cur, ensure_ascii=False)
-                ch.healthy = True
-                ch.fail_count = 0
-                ch.last_error = None
-                ch.last_test_at = utcnow()
-                await s.commit()
+            if not token:
+                return False, "empty_token"
+            await self._save_token(channel_id, token)
             self._last_ok[channel_id] = time.monotonic()
             log.info("deepseek 自动续期成功 channel=%s account=%s", channel_id, account)
             return True, "refreshed"
+
+    async def _save_token(self, channel_id: int, token: str) -> None:
+        async with self.db.session() as s:
+            ch = await s.get(Channel, channel_id)
+            if ch is None:
+                return
+            try:
+                cur = json.loads(ch.config or "{}")
+            except ValueError:
+                cur = {}
+            cur["user_token"] = token
+            ch.config = json.dumps(cur, ensure_ascii=False)
+            ch.healthy = True
+            ch.fail_count = 0
+            ch.last_error = None
+            ch.last_test_at = utcnow()
+            await s.commit()
 
     async def _record_error(self, channel_id: int, message: str) -> None:
         async with self.db.session() as s:

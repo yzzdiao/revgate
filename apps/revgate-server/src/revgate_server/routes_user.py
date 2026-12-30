@@ -36,12 +36,14 @@ from revgate_core import (
 )
 from revgate_core.models import utcnow
 
+from . import deepseek_browser as dsb
 from .deepseek_auth import (
     DeepSeekLoginError,
     deepseek_password_login,
     deepseek_validate_token,
     encrypt_password,
     load_secret_key,
+    save_state_file,
 )
 from .schemas import KeyCreate, KeyUpdate
 
@@ -653,34 +655,151 @@ async def _upsert_deepseek_channel(
         return ch
 
 
+# ---------------------------------------------------------------------------
+# 账号密码登录绑定：无头浏览器走 chat.deepseek.com 的「密码登录」，DeepSeek 会要求
+# 短信二次验证（MFA_VERIFICATION_CODE_REQUIRED）—— 这里把浏览器会话保留在内存里，
+# 前端先收验证码 → 再提交 /me/deepseek/login/mfa 完成登录，成功后保存浏览器会话存档供续期用。
+# ---------------------------------------------------------------------------
+
+_PWD_SESSIONS: dict[str, dict[str, Any]] = {}
+PWD_TTL = 600.0  # 秒；从拉起浏览器开始，超时自动关闭
+
+
+def _mask_account(account: str) -> str:
+    acc = (account or "").strip()
+    if "@" in acc:
+        name, _, domain = acc.partition("@")
+        return f"{name[:2]}***@{domain}"
+    digits = "".join(ch for ch in acc if ch.isdigit())
+    if len(digits) >= 7:
+        return f"+86 {digits[:3]}****{digits[-4:]}"
+    return acc
+
+
+async def _pwd_close(sess: dict[str, Any] | None) -> None:
+    if not sess:
+        return
+    try:
+        await dsb.close_engine(sess.get("engine"))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _pwd_cleanup_user(user_id: int) -> None:
+    for sid, sess in list(_PWD_SESSIONS.items()):
+        if sess.get("user_id") == user_id:
+            _PWD_SESSIONS.pop(sid, None)
+            await _pwd_close(sess)
+
+
+async def _pwd_gc() -> None:
+    now = time.monotonic()
+    for sid, sess in list(_PWD_SESSIONS.items()):
+        if now - float(sess.get("created") or 0) > PWD_TTL:
+            _PWD_SESSIONS.pop(sid, None)
+            await _pwd_close(sess)
+
+
+async def _finish_pwd_bind(request: Request, user: User, sess: dict[str, Any], token: str) -> dict:
+    """短信验证通过后：保存浏览器会话存档 + 绑定渠道（同时保存账号与加密密码）。"""
+    cfg_app = request.app.state.config
+    state: dict[str, Any] = {}
+    try:
+        state = await dsb.get_storage_state(sess["engine"])
+    except Exception:  # noqa: BLE001
+        state = {}
+    _PWD_SESSIONS.pop(sess.get("id"), None)
+    await _pwd_close(sess)
+    ch = await _upsert_deepseek_channel(request, user, token, creds=(sess["account"], sess["password"]))
+    if state:
+        save_state_file(cfg_app, ch.id, state)
+    return {"ok": True, "method": "password", "channel": _public_channel(ch)}
+
+
 @router.post("/me/deepseek/login")
 async def bind_deepseek(request: Request, body: dict, user: User = Depends(get_current_user)) -> dict:
     """绑定自己的 DeepSeek 网页账号：手机号/邮箱 + 密码登录换 userToken，或直接粘贴 userToken。
 
-    绑定成功后自动创建 / 更新一条归属自己的 deepseek-web 渠道。
+    密码登录若被 DeepSeek 要求短信二次验证，会返回 ``{ok: false, need_mfa: true, session_id}``，
+    前端接着调 ``/me/deepseek/login/mfa`` 提交验证码即可。绑定成功后自动创建 / 更新归属自己的 deepseek-web 渠道。
     """
     account = str(body.get("account") or body.get("email") or body.get("phone") or "").strip()
     password = str(body.get("password") or "")
     pasted = str(body.get("user_token") or "").strip()
-    method = "password"
-    if pasted:
-        token = pasted
-        method = "token"
-    else:
-        if not account or not password:
-            raise HTTPException(status_code=400, detail="请填写 DeepSeek 账号（手机号或邮箱）和密码，或粘贴 userToken")
-        try:
-            token = await deepseek_password_login(account, password)
-        except DeepSeekLoginError as e:
-            raise HTTPException(status_code=e.status, detail=str(e)) from e
 
-    err = await deepseek_validate_token(token)
-    if err:
-        raise HTTPException(status_code=400, detail=err)
-    # 账密方式绑定：顺手把账号+加密密码存下来，userToken 过期时自动续期
-    creds = (account, password) if method == "password" else None
-    ch = await _upsert_deepseek_channel(request, user, token, creds=creds)
-    return {"ok": True, "method": method, "channel": _public_channel(ch)}
+    if pasted:
+        err = await deepseek_validate_token(pasted)
+        if err:
+            raise HTTPException(status_code=400, detail=err)
+        ch = await _upsert_deepseek_channel(request, user, pasted)
+        return {"ok": True, "method": "token", "channel": _public_channel(ch)}
+
+    if not account or not password:
+        raise HTTPException(status_code=400, detail="请填写 DeepSeek 账号（手机号或邮箱）和密码，或粘贴 userToken")
+
+    await _pwd_gc()
+    await _pwd_cleanup_user(user.id)
+    try:
+        engine = await dsb.launch_login_page()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"启动无头浏览器失败: {e}") from e
+
+    sid = secrets.token_urlsafe(18)
+    sess: dict[str, Any] = {
+        "id": sid,
+        "user_id": user.id,
+        "created": time.monotonic(),
+        "engine": engine,
+        "account": account,
+        "password": password,
+    }
+    _PWD_SESSIONS[sid] = sess
+
+    res = await dsb.submit_password(engine, account, password)
+    if res.get("status") == "ok" and res.get("token"):
+        return await _finish_pwd_bind(request, user, sess, str(res["token"]))
+    if res.get("status") == "mfa":
+        sent = await dsb.send_mfa_code(engine)
+        hint = _mask_account(account)
+        msg = f"已发送短信验证码到 {hint}" if sent.get("ok") else (sent.get("message") or "请点「重新发送」获取验证码")
+        return {"ok": False, "need_mfa": True, "session_id": sid, "account_hint": hint, "message": msg}
+
+    _PWD_SESSIONS.pop(sid, None)
+    await _pwd_close(sess)
+    raise HTTPException(status_code=400, detail=res.get("message") or "DeepSeek 登录失败")
+
+
+@router.post("/me/deepseek/login/mfa")
+async def bind_deepseek_mfa(request: Request, body: dict, user: User = Depends(get_current_user)) -> dict:
+    """提交短信验证码，完成「账号密码登录」绑定。"""
+    sid = str(body.get("session_id") or "")
+    code = str(body.get("code") or "").strip()
+    sess = _PWD_SESSIONS.get(sid)
+    if sess is None or sess.get("user_id") != user.id:
+        raise HTTPException(status_code=404, detail="登录会话不存在或已过期，请重新用账号密码登录")
+    if time.monotonic() - float(sess.get("created") or 0) > PWD_TTL:
+        _PWD_SESSIONS.pop(sid, None)
+        await _pwd_close(sess)
+        raise HTTPException(status_code=404, detail="登录会话已过期（超过 10 分钟），请重新用账号密码登录")
+    if not code:
+        raise HTTPException(status_code=400, detail="请输入短信验证码")
+    res = await dsb.verify_mfa_code(sess["engine"], code)
+    if res.get("status") == "ok" and res.get("token"):
+        return await _finish_pwd_bind(request, user, sess, str(res["token"]))
+    raise HTTPException(status_code=400, detail=res.get("message") or "验证码验证失败")
+
+
+@router.post("/me/deepseek/login/mfa/resend")
+async def bind_deepseek_mfa_resend(request: Request, body: dict, user: User = Depends(get_current_user)) -> dict:
+    """重新发送短信验证码。"""
+    sid = str(body.get("session_id") or "")
+    sess = _PWD_SESSIONS.get(sid)
+    if sess is None or sess.get("user_id") != user.id:
+        raise HTTPException(status_code=404, detail="登录会话不存在或已过期，请重新用账号密码登录")
+    sent = await dsb.send_mfa_code(sess["engine"])
+    if not sent.get("ok"):
+        raise HTTPException(status_code=400, detail=sent.get("message") or "发送验证码失败")
+    return {"ok": True, "message": sent.get("message") or "验证码已发送"}
 
 
 # ---------------------------------------------------------------------------

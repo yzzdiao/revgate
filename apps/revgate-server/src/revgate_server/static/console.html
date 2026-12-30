@@ -291,11 +291,20 @@
           </div>
           <form class="method recommended" id="dsPwForm">
             <h3>方式二 · 账号密码登录 <span class="chip chip-ok" style="height:20px">推荐 · 可自动续期</span></h3>
-            <p>填你登录 chat.deepseek.com 用的 <b>手机号（或邮箱）</b> 和密码。账号和密码会加密保存在本机，DeepSeek 登录过期时自动重新登录续期，无需手动重扫。</p>
+            <p>填你登录 chat.deepseek.com 用的 <b>手机号（或邮箱）</b> 和密码。网关会用真实浏览器走官方密码登录（新设备会要求 <b>短信验证码</b>，下一步会发到你手机），成功后账号密码加密保存并记住浏览器会话，DeepSeek 登录过期时自动续期。</p>
             <div class="field"><label for="dsAccount">DeepSeek 账号（手机号或邮箱）</label><input id="dsAccount" type="text" autocomplete="off" placeholder="手机号 138… 或 you@example.com" /></div>
             <div class="field"><label for="dsPass">密码</label><input id="dsPass" type="password" autocomplete="off" placeholder="DeepSeek 登录密码" /></div>
+            <div class="field hidden" id="dsMfaBox">
+              <label for="dsMfaCode">短信验证码（DeepSeek 发到你手机的 6 位数字）</label>
+              <div style="display:flex;gap:8px;align-items:center">
+                <input id="dsMfaCode" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="请输入验证码" style="flex:1" />
+                <button class="btn btn-sm" type="button" id="dsMfaResend" onclick="resendMfa()">重新发送</button>
+              </div>
+              <div class="hint" id="dsMfaHint" style="margin-top:6px"></div>
+            </div>
             <div class="hint" style="margin-bottom:10px">平时只用 <b>短信验证码 / 微信扫码</b> 登录、没设过密码？打开 chat.deepseek.com 登录页 → 点下面「密码登录」→ 点「忘记密码」，用手机验证码设一个新密码，再回来填「手机号 + 这个密码」即可。</div>
             <button class="btn" type="submit" id="dsPwBtn">登录并绑定</button>
+            <button class="btn btn-primary hidden" type="submit" id="dsMfaBtn">验证并绑定</button>
           </form>
           <form class="method" id="dsTokenForm">
             <h3>方式三 · 粘贴 userToken</h3>
@@ -657,7 +666,7 @@ async function loadDeepSeek() {
     const modelChips = (ch.models || []).map((m) => `<span class="tag-model">${esc(m)}</span>`).join("") || '<span class="muted">适配器默认</span>';
     const authDead = !ch.healthy && /登出|失效|INVALID_TOKEN|Authorization Failed|重新扫码/i.test(ch.last_error || "");
     const warnBar = authDead
-      ? `<div class="notice warn" style="margin-bottom:14px;align-items:center;justify-content:space-between;gap:12px"><span>DeepSeek 登录已失效（账号在 DeepSeek 侧被登出）。点右边 <b>「立即重新登录」</b>，用 <b>邮箱 + 密码</b> 登录一次：成功后立即恢复，并自动开启过期续期。</span><button class="btn btn-sm btn-primary" onclick="showRebind()">立即重新登录</button></div>`
+      ? `<div class="notice warn" style="margin-bottom:14px;align-items:center;justify-content:space-between;gap:12px"><span>DeepSeek 登录已失效（账号在 DeepSeek 侧被登出）。点右边 <b>「立即重新登录」</b>，用 <b>手机号（或邮箱）+ 密码</b> 登录一次（会发短信验证码）：成功后立即恢复，并自动开启过期续期。</span><button class="btn btn-sm btn-primary" onclick="showRebind()">立即重新登录</button></div>`
       : "";
     $("dsBound").innerHTML = `
       <div class="card">
@@ -678,13 +687,14 @@ async function loadDeepSeek() {
           <dt>登录令牌</dt><dd class="mono">${esc((ch.config || {}).user_token || "—")}</dd>
           <dt>自动续期</dt><dd>${ch.auto_refresh
             ? `<span class="chip chip-ok">已开启</span> <span class="muted">登录过期会按 ${esc((ch.config || {}).login_account || (ch.config || {}).login_email || "保存的账号")} 自动重新登录</span>`
-            : `<span class="chip chip-warn">未开启</span> <span class="muted">当前是粘贴/扫码的 token，过期后需要手动重绑；点右上角「重新登录 DeepSeek」用邮箱密码登录一次即可开启自动续期</span>`}</dd>
+            : `<span class="chip chip-warn">未开启</span> <span class="muted">当前是粘贴/扫码的 token，过期后需要手动重绑；点右上角「重新登录 DeepSeek」用账号密码登录一次即可开启自动续期</span>`}</dd>
           ${ch.last_error ? `<dt>最近错误</dt><dd class="err-text">${esc(ch.last_error)}</dd>` : ""}
         </dl>
       </div>`;
   } catch (e) { $("dsBound").innerHTML = `<div class="card"><div class="empty"><div class="empty-title">加载失败</div><div class="empty-desc">${esc(e.message)}</div><button class="btn" onclick="loadDeepSeek()">重试</button></div></div>`; }
 }
 function showRebind() {
+  resetMfa();
   $("dsBound").innerHTML = "";
   $("dsBindArea").classList.remove("hidden");
   const el = $("dsBindArea");
@@ -751,18 +761,66 @@ async function pollQr() {
     $("qrStartBtn").disabled = false; $("qrStartBtn").textContent = "重新获取二维码";
   } finally { QR.busy = false; }
 }
+let MFA = { sid: null };
+function resetMfa() {
+  MFA.sid = null;
+  const box = $("dsMfaBox"); if (box) box.classList.add("hidden");
+  const code = $("dsMfaCode"); if (code) code.value = "";
+  const hint = $("dsMfaHint"); if (hint) hint.textContent = "";
+  const pw = $("dsPwBtn"); if (pw) { pw.classList.remove("hidden"); pw.textContent = "登录并绑定"; }
+  const mb = $("dsMfaBtn"); if (mb) mb.disabled = false;
+}
+function showMfa(sid, hint) {
+  MFA.sid = sid;
+  $("dsMfaBox").classList.remove("hidden");
+  $("dsMfaHint").textContent = hint || "";
+  $("dsPwBtn").classList.add("hidden");
+  const c = $("dsMfaCode"); if (c) { c.value = ""; setTimeout(() => c.focus(), 60); }
+}
+async function finishBind(r) {
+  toast(r.method === "password" ? "已通过账号密码绑定 DeepSeek，登录过期会自动续期" : "已用 userToken 绑定 DeepSeek（不会自动续期）", 3600);
+  resetMfa();
+  $("dsPwForm").reset(); $("dsTokenForm").reset();
+  await loadDeepSeek();
+}
 async function bindDeepSeek(body, btn) {
   btn.disabled = true; const old = btn.textContent; btn.textContent = "正在登录…";
   try {
     const r = await api("/me/deepseek/login", { method: "POST", body: JSON.stringify(body) });
-    toast(r.method === "password" ? "已通过账号密码绑定 DeepSeek，登录过期会自动续期" : "已用 userToken 绑定 DeepSeek（不会自动续期）", 3600);
-    $("dsPwForm").reset(); $("dsTokenForm").reset();
-    await loadDeepSeek();
+    if (r.need_mfa) {
+      showMfa(r.session_id, (r.message || "已发送短信验证码") + "，请查看手机短信填入下方验证码");
+      toast(r.message || "DeepSeek 要求短信验证，已发送验证码", 3600);
+      return;
+    }
+    await finishBind(r);
   } catch (e) { toast("绑定失败: " + e.message, 5000); }
   finally { btn.disabled = false; btn.textContent = old; }
 }
+async function submitMfa(code) {
+  const btn = $("dsMfaBtn"); btn.disabled = true; const old = btn.textContent; btn.textContent = "验证中…";
+  try {
+    const r = await api("/me/deepseek/login/mfa", { method: "POST", body: JSON.stringify({ session_id: MFA.sid, code }) });
+    await finishBind(r);
+  } catch (e) { toast("验证失败: " + e.message, 5000); }
+  finally { btn.disabled = false; btn.textContent = old; }
+}
+async function resendMfa() {
+  if (!MFA.sid) return;
+  const btn = $("dsMfaResend"); btn.disabled = true;
+  try {
+    const r = await api("/me/deepseek/login/mfa/resend", { method: "POST", body: JSON.stringify({ session_id: MFA.sid }) });
+    toast(r.message || "验证码已重新发送", 3000);
+  } catch (e) { toast("发送失败: " + e.message, 4000); }
+  finally { btn.disabled = false; }
+}
 $("dsPwForm").addEventListener("submit", (e) => {
   e.preventDefault();
+  if (MFA.sid) {
+    const code = $("dsMfaCode").value.trim();
+    if (!code) return toast("请输入短信验证码");
+    submitMfa(code);
+    return;
+  }
   const account = $("dsAccount").value.trim(), password = $("dsPass").value;
   if (!account || !password) return toast("请填写手机号（或邮箱）和密码");
   bindDeepSeek({ account, password }, $("dsPwBtn"));

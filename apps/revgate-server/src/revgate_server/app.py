@@ -47,7 +47,7 @@ def create_app(
     service = GatewayService(db, cfg)
     watchdog = Watchdog(db, cfg, service)
     # DeepSeek userToken 过期（几小时到几天就会掉）时用保存的账密自动续期：请求失败重试 + 看门狗巡检两条路都会触发
-    deepseek_refresher = DeepSeekTokenRefresher(db, load_secret_key(cfg))
+    deepseek_refresher = DeepSeekTokenRefresher(db, load_secret_key(cfg), config=cfg)
     service.token_refresher = deepseek_refresher.refresh
     watchdog.token_refresher = deepseek_refresher.refresh
     cache = TTLCache(ttl=cfg.cache.ttl, max_items=cfg.cache.max_items) if cfg.cache.enabled else None
@@ -69,7 +69,7 @@ def create_app(
                     pass
             await db.dispose()
 
-    app = FastAPI(title="RevGate", version="0.8.5", lifespan=lifespan)
+    app = FastAPI(title="RevGate", version="0.8.6", lifespan=lifespan)
     app.state.config = cfg
     app.state.db = db
     app.state.service = service
