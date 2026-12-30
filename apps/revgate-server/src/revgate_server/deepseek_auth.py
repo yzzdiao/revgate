@@ -58,15 +58,35 @@ def _ios_headers() -> dict[str, str]:
     }
 
 
-async def deepseek_password_login(email: str, password: str) -> str:
-    """用 DeepSeek 账号邮箱+密码换 userToken（走 iOS 客户端登录接口，绕开网页 WAF）。"""
+def parse_account(account: str) -> tuple[str, str]:
+    """把「手机号或邮箱」拆成 iOS 登录接口要的 (email, mobile) 字段。
+
+    - 含 ``@`` 视为邮箱；
+    - 其余视为中国大陆手机号（允许 ``+86`` / ``86`` / 空格 / 短横线写法）。
+    """
+    acc = (account or "").strip()
+    if "@" in acc:
+        return acc.lower(), ""
+    digits = "".join(ch for ch in acc if ch.isdigit())
+    if len(digits) == 13 and digits.startswith("86"):
+        digits = digits[2:]
+    return "", digits
+
+
+async def deepseek_password_login(account: str, password: str) -> str:
+    """用 DeepSeek 账号的「手机号或邮箱 + 密码」换 userToken（走 iOS 客户端登录接口，绕开网页 WAF）。
+
+    注意：如果账号平时只用短信验证码 / 微信扫码登录、从没设过密码，需要先在 chat.deepseek.com
+    登录页 →「密码登录」→「忘记密码」用验证码设一个密码，才能走这条路。
+    """
+    email, mobile = parse_account(account)
     payload = {
         "email": email,
+        "mobile": mobile,
+        "area_code": "+86" if mobile else "",
         "password": password,
         "device_id": base64.b64encode(os.urandom(32)).decode(),
         "os": "ios",
-        "mobile": "",
-        "area_code": "",
     }
     try:
         async with httpx.AsyncClient(timeout=30) as client:
@@ -84,6 +104,12 @@ async def deepseek_password_login(email: str, password: str) -> str:
     token = ((biz.get("user") or {}).get("token")) or ""
     if r.status_code != 200 or data.get("code", 0) != 0 or block.get("biz_code", 0) != 0 or not token:
         msg = block.get("biz_msg") or data.get("msg") or f"HTTP {r.status_code}"
+        if "PASSWORD_OR_USER_NAME_IS_WRONG" in str(msg) or "密码错误" in str(block.get("biz_toast") or ""):
+            raise DeepSeekLoginError(
+                "账号或密码不对。如果你平时是短信验证码 / 微信扫码登录、还没设过密码："
+                "请到 chat.deepseek.com 登录页 →「密码登录」→「忘记密码」用验证码设一个密码后，再用「手机号 + 该密码」绑定",
+                400,
+            )
         raise DeepSeekLoginError(f"DeepSeek 登录失败: {msg}", 400)
     return token
 
@@ -189,7 +215,7 @@ class DeepSeekTokenRefresher:
                 cfg = json.loads(ch.config or "{}")
             except ValueError:
                 return False
-        return bool(cfg.get("login_email") and cfg.get("login_password"))
+        return bool((cfg.get("login_account") or cfg.get("login_email")) and cfg.get("login_password"))
 
     async def refresh(self, channel_id: int) -> tuple[bool, str]:
         lock = self._lock(channel_id)
@@ -205,16 +231,16 @@ class DeepSeekTokenRefresher:
                     cfg = json.loads(ch.config or "{}")
                 except ValueError:
                     cfg = {}
-            email = str(cfg.get("login_email") or "").strip()
+            account = str(cfg.get("login_account") or cfg.get("login_email") or "").strip()
             enc = str(cfg.get("login_password") or "")
-            if not email or not enc:
+            if not account or not enc:
                 return False, "no_credentials"
             password = decrypt_password(enc, self.key)
             if not password:
                 await self._record_error(channel_id, "保存的 DeepSeek 密码无法解密（加密密钥可能变了），请重新绑定邮箱密码")
                 return False, "decrypt_failed"
             try:
-                token = await deepseek_password_login(email, password)
+                token = await deepseek_password_login(account, password)
             except DeepSeekLoginError as e:
                 msg = str(e)
                 log.warning("deepseek 自动续期失败 channel=%s: %s", channel_id, msg)
@@ -240,7 +266,7 @@ class DeepSeekTokenRefresher:
                 ch.last_test_at = utcnow()
                 await s.commit()
             self._last_ok[channel_id] = time.monotonic()
-            log.info("deepseek 自动续期成功 channel=%s email=%s", channel_id, email)
+            log.info("deepseek 自动续期成功 channel=%s account=%s", channel_id, account)
             return True, "refreshed"
 
     async def _record_error(self, channel_id: int, message: str) -> None:

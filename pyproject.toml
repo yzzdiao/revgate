@@ -1,6 +1,6 @@
 [project]
 name = "revgate-workspace"
-version = "0.8.4"
+version = "0.8.5"
 description = "RevGate — 自研 LLM 逆向网关 monorepo（uv workspace 根）"
 requires-python = ">=3.11"
 # 根是 virtual 项目：把全部 member 列为依赖，`uv sync` 一次装齐整个 workspace

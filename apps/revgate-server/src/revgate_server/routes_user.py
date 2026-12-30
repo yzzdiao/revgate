@@ -601,8 +601,8 @@ async def _upsert_deepseek_channel(
         "timeout": 600,
     }
     if creds is not None:
-        email, password = creds
-        channel_config["login_email"] = email.strip()
+        account, password = creds
+        channel_config["login_account"] = account.strip()
         channel_config["login_password"] = encrypt_password(password, load_secret_key(cfg_app))
     db = request.app.state.db
     async with db.session() as s:
@@ -638,7 +638,7 @@ async def _upsert_deepseek_channel(
                     old_cfg = json.loads(ch.config or "{}")
                 except ValueError:
                     old_cfg = {}
-                for k in ("login_email", "login_password"):
+                for k in ("login_account", "login_email", "login_password"):
                     if old_cfg.get(k):
                         channel_config[k] = old_cfg[k]
             ch.config = json.dumps(channel_config, ensure_ascii=False)
@@ -655,11 +655,11 @@ async def _upsert_deepseek_channel(
 
 @router.post("/me/deepseek/login")
 async def bind_deepseek(request: Request, body: dict, user: User = Depends(get_current_user)) -> dict:
-    """绑定自己的 DeepSeek 网页账号：邮箱+密码登录换 userToken，或直接粘贴 userToken。
+    """绑定自己的 DeepSeek 网页账号：手机号/邮箱 + 密码登录换 userToken，或直接粘贴 userToken。
 
     绑定成功后自动创建 / 更新一条归属自己的 deepseek-web 渠道。
     """
-    email = str(body.get("email") or "").strip()
+    account = str(body.get("account") or body.get("email") or body.get("phone") or "").strip()
     password = str(body.get("password") or "")
     pasted = str(body.get("user_token") or "").strip()
     method = "password"
@@ -667,18 +667,18 @@ async def bind_deepseek(request: Request, body: dict, user: User = Depends(get_c
         token = pasted
         method = "token"
     else:
-        if not email or not password:
-            raise HTTPException(status_code=400, detail="请填写 DeepSeek 账号邮箱和密码，或粘贴 userToken")
+        if not account or not password:
+            raise HTTPException(status_code=400, detail="请填写 DeepSeek 账号（手机号或邮箱）和密码，或粘贴 userToken")
         try:
-            token = await deepseek_password_login(email, password)
+            token = await deepseek_password_login(account, password)
         except DeepSeekLoginError as e:
             raise HTTPException(status_code=e.status, detail=str(e)) from e
 
     err = await deepseek_validate_token(token)
     if err:
         raise HTTPException(status_code=400, detail=err)
-    # 账密方式绑定：顺手把邮箱+加密密码存下来，userToken 过期时自动续期
-    creds = (email, password) if method == "password" else None
+    # 账密方式绑定：顺手把账号+加密密码存下来，userToken 过期时自动续期
+    creds = (account, password) if method == "password" else None
     ch = await _upsert_deepseek_channel(request, user, token, creds=creds)
     return {"ok": True, "method": method, "channel": _public_channel(ch)}
 

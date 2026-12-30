@@ -250,9 +250,85 @@ def test_bind_with_password_saves_encrypted_credentials_and_masks_them(client, m
 
     cfg = client.portal.call(read_cfg)
     assert cfg["user_token"] == "pasted-token-1234567890"
-    assert cfg["login_email"] == "ds@example.com"
+    assert cfg["login_account"] == "ds@example.com"
     assert cfg["login_password"].startswith("enc:v1:")
 
     # 管理端渠道列表也不暴露密码密文
     admin_row = client.get("/admin/api/channels", headers={"X-Admin-Token": "test-admin-token"}).json()["items"][0]
     assert admin_row["config"]["login_password"] == "***"
+
+
+def test_parse_account_handles_phone_and_email():
+    from revgate_server.deepseek_auth import parse_account
+
+    assert parse_account("me@Example.com") == ("me@example.com", "")
+    assert parse_account("13800138000") == ("", "13800138000")
+    assert parse_account("+86 138-0013-8000") == ("", "13800138000")
+    assert parse_account("8613800138000") == ("", "13800138000")
+
+
+@pytest.mark.asyncio
+async def test_password_login_sends_mobile_or_email(monkeypatch):
+    import httpx
+
+    from revgate_server import deepseek_auth
+
+    captured = {}
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            captured["json"] = json
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"biz_code": 0, "biz_data": {"user": {"token": "tk-new"}}}},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(deepseek_auth.httpx, "AsyncClient", FakeClient)
+    assert await deepseek_auth.deepseek_password_login("13800138000", "pw") == "tk-new"
+    assert captured["json"]["mobile"] == "13800138000"
+    assert captured["json"]["area_code"] == "+86"
+    assert captured["json"]["email"] == ""
+    assert await deepseek_auth.deepseek_password_login("me@example.com", "pw") == "tk-new"
+    assert captured["json"]["email"] == "me@example.com"
+    assert captured["json"]["mobile"] == ""
+
+
+@pytest.mark.asyncio
+async def test_password_login_wrong_password_gives_set_password_guide(monkeypatch):
+    import httpx
+
+    from revgate_server import deepseek_auth
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"biz_code": 2, "biz_msg": "PASSWORD_OR_USER_NAME_IS_WRONG",
+                                          "biz_toast": {"content": "密码错误或账户不存在，请检查后重试"}}},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(deepseek_auth.httpx, "AsyncClient", FakeClient)
+    with pytest.raises(deepseek_auth.DeepSeekLoginError) as ei:
+        await deepseek_auth.deepseek_password_login("13800138000", "wrong")
+    msg = str(ei.value)
+    assert "忘记密码" in msg and "忘记密码" in msg and ei.value.status == 400
