@@ -14,9 +14,10 @@
    ``{chat_session_id, parent_message_id, model_type: "default"|"expert", prompt, ref_file_ids: [],
       thinking_enabled, search_enabled, action: null, preempt: false}``
    上行是 SSE：``event: ready`` 带 ``response_message_id``（下一轮作 parent_message_id）；
-   ``event: update`` 是 JSON-Patch 增量（``p``/``o``/``v``）：``response/fragments`` 里出现
-   type=THINK 的片段进 reasoning、type=RESPONSE 进 content，后续
-   ``p == "response/fragments/-1/content" && o == "APPEND"`` 的字符串增量归到当前通道；
+   ``event: update``（2026-12 实测事件名为 ``update_session``）是 JSON-Patch 增量（``p``/``o``/``v``）：
+   ``response/fragments`` 列表（``o=APPEND`` 或 o 缺省的整表快照）里 type=THINK 的片段进 reasoning、
+   type=RESPONSE 进 content，后续 ``p == "response/fragments/-1/content" && o == "APPEND"`` 或无 p/o 的
+   裸字符串增量归到当前片段通道；按片段 id 记录已吐字符数做 diff，避免整表快照重复输出；
    ``accumulated_token_usage`` 给出本轮累计 token；``event: close`` 结束。
 6. 多轮会话：远端网页会话由 :class:`~revgate_adapters.session.ConversationStore` 复用，
    命中判据见 session.py（首条 user 一致 + 客户端回放的上轮 assistant 与本地记录一致）。
@@ -171,10 +172,18 @@ class _StreamState:
     content_parts: list[str] = field(default_factory=list)
     reasoning_parts: list[str] = field(default_factory=list)
     tokens: int = 0
+    # 每个片段（按 id；无 id 时按 (列表内位置, 类型)）已经吐出的字符数：
+    # 上游在片段结束时会把「完整 fragments 列表」再推一遍（p=response/fragments，o 缺省），
+    # 靠这个只吐增量、不重复吐已经流过的 text
+    frag_emitted: dict[Any, int] = field(default_factory=dict)
+    last_frag_key: Any = None
+    status: str | None = None
 
-    def emit(self, channel: str, text: str) -> Delta | None:
+    def emit(self, channel: str, text: str, key: Any = None) -> Delta | None:
         if not text:
             return None
+        if key is not None:
+            self.frag_emitted[key] = self.frag_emitted.get(key, 0) + len(text)
         if channel == "reasoning":
             self.reasoning_parts.append(text)
             return Delta(reasoning=text)
@@ -182,25 +191,62 @@ class _StreamState:
         return Delta(content=text)
 
 
-def _fragment_delta(frag: dict[str, Any], st: _StreamState) -> Delta | None:
+def _frag_key(frag: dict[str, Any], index: int) -> Any:
+    fid = frag.get("id")
+    if fid is not None:
+        return ("id", fid)
+    return ("noid", index, str(frag.get("type") or ""))
+
+
+def _consume_fragment(frag: dict[str, Any], key: Any, st: _StreamState) -> Delta | None:
     ftype = str(frag.get("type") or "")
     content = frag.get("content")
     content = content if isinstance(content, str) else ""
+    emitted = st.frag_emitted.get(key, 0)
+    new_text = content[emitted:] if len(content) > emitted else ""
+
     if ftype == "THINK":
         st.current = "reasoning"
-        return st.emit("reasoning", content)
+        st.last_frag_key = key
+        return st.emit("reasoning", new_text, key)
     if ftype == "RESPONSE":
         st.current = "output"
-        return st.emit("output", content)
+        st.last_frag_key = key
+        return st.emit("output", new_text, key)
     if ftype in ("SEARCH", "SEARCH_REF"):
         st.current = "reasoning"
-        note = f"\n[search] {content}\n" if content else "\n[search]\n"
-        return st.emit("reasoning", note)
+        st.last_frag_key = key
+        if emitted == 0:
+            # 首个快照：一次性把片段包成 [search] 记入思考流
+            note = f"\n[search] {content}\n" if content else "\n[search]\n"
+            return st.emit("reasoning", note, key)
+        return st.emit("reasoning", new_text, key)
     return None
 
 
+def _consume_fragments(frags: list[Any], st: _StreamState) -> list[Delta]:
+    out: list[Delta] = []
+    for idx, frag in enumerate(frags):
+        if not isinstance(frag, dict):
+            continue
+        d = _consume_fragment(frag, _frag_key(frag, idx), st)
+        if d is not None:
+            out.append(d)
+    return out
+
+
 def process_update(data: dict[str, Any], st: _StreamState) -> list[Delta]:
-    """把一条 upstream ``update`` 事件转成 0..n 个 Delta（同时更新状态机）。"""
+    """把一条 upstream ``update_session`` / ``update`` 事件转成 0..n 个 Delta（同时更新状态机）。
+
+    实测（2026-12-30，chat.deepseek.com）的事件形态：
+    - ``{"v": {"response": {...snapshot...}}}``                     整包快照（fragments 全量 + usage）
+    - ``{"p": "response/fragments/-1/content", "o": "APPEND", "v": "回答"}`` 当前片段增量
+    - ``{"v": "数字"}``（无 p/o）                                     同上，继续追加到当前片段
+    - ``{"p": "response/fragments", "v": [{...THINK 全文}, {...RESPONSE 全文}]}`` 片段列表快照（o 缺省 = SET）
+    - ``{"p": "response", "o": "BATCH", "v": [{"p": "accumulated_token_usage", "v": 69}, ...]}``
+    - ``{"p": "response/status", "o": "SET", "v": "FINISHED"}`` / ``{"updated_at": ...}``
+    片段列表/快照都按「每个片段已吐字符数」做增量 diff，避免重复输出。
+    """
     out: list[Delta] = []
     v = data.get("v")
     p = data.get("p")
@@ -211,45 +257,48 @@ def process_update(data: dict[str, Any], st: _StreamState) -> list[Delta]:
         resp = v["response"]
         if resp.get("message_id") is not None and st.response_message_id is None:
             st.response_message_id = resp.get("message_id")
-        for frag in resp.get("fragments") or []:
-            if isinstance(frag, dict):
-                d = _fragment_delta(frag, st)
-                if d is not None:
-                    out.append(d)
+        if resp.get("status"):
+            st.status = str(resp.get("status"))
+        out.extend(_consume_fragments(resp.get("fragments") or [], st))
         usage = resp.get("accumulated_token_usage")
         if isinstance(usage, (int, float)):
             st.tokens = int(usage)
         return out
 
-    # 形态 2：fragments 数组追加（新片段到位）
-    if p == "response/fragments" and o == "APPEND" and isinstance(v, list):
-        for frag in v:
-            if isinstance(frag, dict):
-                d = _fragment_delta(frag, st)
-                if d is not None:
-                    out.append(d)
+    # 形态 2：fragments 数组（APPEND 新片段，或 o 缺省的整表快照）——按片段 id 增量 diff
+    if p == "response/fragments" and isinstance(v, list):
+        out.extend(_consume_fragments(v, st))
         return out
 
     # 形态 3：当前片段正文追加
     if isinstance(v, str):
-        if p == "response/fragments/-1/content" and o in ("APPEND", "SET"):
-            d = st.emit(st.current, v)
+        if p == "response/fragments/-1/content" and o in ("APPEND", "SET", None):
+            d = st.emit(st.current, v, st.last_frag_key if st.last_frag_key is not None else ("cur",))
             if d is not None:
                 out.append(d)
             return out
         if p is None and o in ("APPEND", None):
-            d = st.emit(st.current, v)
+            d = st.emit(st.current, v, st.last_frag_key if st.last_frag_key is not None else ("cur",))
             if d is not None:
                 out.append(d)
             return out
+        if p == "response/status" and o in ("SET", None):
+            st.status = v
+        return out
 
-    # 形态 4：token 用量 / 批量补丁
+    # 形态 4：token 用量 / 批量补丁 / 状态
     if p == "accumulated_token_usage" and isinstance(v, (int, float)):
         st.tokens = int(v)
     elif p == "response" and o == "BATCH" and isinstance(v, list):
         for patch in v:
-            if isinstance(patch, dict) and patch.get("p") == "accumulated_token_usage" and isinstance(patch.get("v"), (int, float)):
+            if not isinstance(patch, dict):
+                continue
+            if patch.get("p") == "accumulated_token_usage" and isinstance(patch.get("v"), (int, float)):
                 st.tokens = int(patch["v"])
+            elif patch.get("p") == "quasi_status" and isinstance(patch.get("v"), str):
+                st.status = patch["v"]
+    elif p == "response/status" and isinstance(v, str):
+        st.status = v
     return out
 
 
@@ -269,7 +318,7 @@ class DeepSeekWebAdapter(Adapter):
     description = "DeepSeek 网页版（chat.deepseek.com）逆向：userToken + PoW + SSE JSON-Patch 增量，多轮会话复用"
     config_template = {
         "user_token": "浏览器 localStorage.userToken 里的 value（不是整段 JSON）",
-        "pow_wasm": "/opt/revgate/sha3_wasm_bg.wasm（从 chat.deepseek.com 前端下载，见 docs/deepseek-web.md）",
+        "pow_wasm": "/app/data/sha3_wasm_bg.wasm（Docker 部署填这个容器内路径；裸机部署换成宿主机上 sha3_wasm_bg.wasm 的绝对路径，获取方式见 docs/deepseek-web.md）",
         "base_url": DEFAULT_BASE_URL,
         "models": list(DEFAULT_MODEL_PRESETS),
         "max_cached_sessions": 8,

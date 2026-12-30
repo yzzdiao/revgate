@@ -1,5 +1,22 @@
 # 变更日志
 
+## v0.5.1 — 2026-12-30
+
+**修复 DeepSeek 网页版思考模式「只有思考、正文为空」的线上 bug**（真实账号首测暴露）。
+
+### 修复
+- `deepseek-web` 适配器 SSE 状态机按 2026-12-30 在 chat.deepseek.com 实测事件重新对齐：
+  - 事件名实际为 `update_session`（旧代码按 `update` 兼容通配处理，不是问题根因，但文档/注释已更正）；
+  - **根因**：带思考的回复里，正文（`RESPONSE`）片段只在片段结束时的**整表快照** `{"p":"response/fragments","v":[{THINK 全文}, {RESPONSE 全文}]}` 中出现，而该事件**没有 `o:"APPEND"`**，旧代码只认 `o=="APPEND"` 导致整个片段被丢弃 → `content` 为空。现在 `p=="response/fragments"` 的列表无论 `o` 是 `APPEND` 还是缺省（整表 SET）都处理；
+  - 处理整表快照时按**片段 id 记录已吐字符数**做增量 diff：已经流式吐过的 `THINK` 全文不重复输出，只补新片段/新增量；并同步切换 `current` 通道（快照末尾是 `RESPONSE` 时后续裸字符串增量归正文）；
+  - 补充跟踪 `response/status` / `quasi_status` 到 `_StreamState.status`。
+- `deepseek-web` 的 `config_template.pow_wasm` 默认提示从宿主机路径改为「Docker 部署填 `/app/data/sha3_wasm_bg.wasm`；裸机填宿主机绝对路径」，避免新建渠道时照抄宿主机路径导致「找不到 PoW wasm 文件」。
+- 文档 `docs/deepseek-web.md` 补记 `update_session` 事件名与 fragments 整表快照说明。
+
+### 测试
+- 测试数 75 → 78：新增 `tests/test_v06.py`（3 个）：真实抓包事件序列逐条复现（思考不重复、正文 `2` 输出、usage 69、status FINISHED、后续裸增量进正文）、单包快照直达正文、`update_session` 事件名经适配器端到端 MockTransport 验证。
+- 线上真实账号回归：`deepseek-chat`（思考，流式/非流式）正文与 `reasoning_content` 均正常；`web-deepseek` 正常。
+
 ## v0.5.0 — 2026-12-30
 
 生产部署就绪版：真正跑在服务器上（Docker + Nginx HTTPS）所需的工程化补齐，外加管理台最关键的一块缺失——渠道编辑。
