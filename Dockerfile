@@ -15,7 +15,8 @@ ENV PYTHONUNBUFFERED=1 \
     TZ=Asia/Shanghai \
     REVGATE_HOST=0.0.0.0 \
     REVGATE_PORT=3000 \
-    REVGATE_CONFIG=/app/config.yaml
+    REVGATE_CONFIG=/app/config.yaml \
+    REVGATE_CHROMIUM_PATH=/usr/bin/chromium
 
 WORKDIR /app
 
@@ -23,6 +24,11 @@ WORKDIR /app
 COPY packages/revgate-core ./packages/revgate-core
 COPY packages/revgate-adapters ./packages/revgate-adapters
 COPY apps/revgate-server ./apps/revgate-server
+
+# 扫码登录用：无头 Chromium + 中文字体（候选校验/登录页截图要显示中文）
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends chromium ca-certificates fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
 
 RUN pip install "./packages/revgate-core" "./packages/revgate-adapters[deepseek-web]" "./apps/revgate-server" \
     && useradd --create-home --uid 10001 revgate \

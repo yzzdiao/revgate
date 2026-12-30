@@ -12,6 +12,7 @@ import json
 import os
 import random
 import secrets
+import time
 from datetime import timedelta
 from typing import Any
 
@@ -384,28 +385,8 @@ async def list_my_channels(request: Request, user: User = Depends(get_current_us
     return {"items": [_public_channel(c) for c in rows]}
 
 
-@router.post("/me/deepseek/login")
-async def bind_deepseek(request: Request, body: dict, user: User = Depends(get_current_user)) -> dict:
-    """绑定自己的 DeepSeek 网页账号：邮箱+密码登录换 userToken，或直接粘贴 userToken。
-
-    绑定成功后自动创建 / 更新一条归属自己的 deepseek-web 渠道。
-    """
-    email = str(body.get("email") or "").strip()
-    password = str(body.get("password") or "")
-    pasted = str(body.get("user_token") or "").strip()
-    method = "password"
-    if pasted:
-        token = pasted
-        method = "token"
-    else:
-        if not email or not password:
-            raise HTTPException(status_code=400, detail="请填写 DeepSeek 账号邮箱和密码，或粘贴 userToken")
-        token = await deepseek_password_login(email, password)
-
-    err = await deepseek_validate_token(token)
-    if err:
-        raise HTTPException(status_code=400, detail=err)
-
+async def _upsert_deepseek_channel(request: Request, user: User, token: str) -> Channel:
+    """把已验证的 userToken 写入（新建或更新）归属该用户的 deepseek-web 渠道。"""
     cfg_app = request.app.state.config
     pow_wasm = (cfg_app.adapter_defaults("deepseek-web").get("pow_wasm")) or "/app/data/sha3_wasm_bg.wasm"
     channel_config = {
@@ -453,8 +434,198 @@ async def bind_deepseek(request: Request, body: dict, user: User = Depends(get_c
                 ch.models = json.dumps(DEEPSEEK_WEB_DEFAULT_MODELS, ensure_ascii=False)
         await s.commit()
         await s.refresh(ch)
-        out = _public_channel(ch)
-    return {"ok": True, "method": method, "channel": out}
+        return ch
+
+
+@router.post("/me/deepseek/login")
+async def bind_deepseek(request: Request, body: dict, user: User = Depends(get_current_user)) -> dict:
+    """绑定自己的 DeepSeek 网页账号：邮箱+密码登录换 userToken，或直接粘贴 userToken。
+
+    绑定成功后自动创建 / 更新一条归属自己的 deepseek-web 渠道。
+    """
+    email = str(body.get("email") or "").strip()
+    password = str(body.get("password") or "")
+    pasted = str(body.get("user_token") or "").strip()
+    method = "password"
+    if pasted:
+        token = pasted
+        method = "token"
+    else:
+        if not email or not password:
+            raise HTTPException(status_code=400, detail="请填写 DeepSeek 账号邮箱和密码，或粘贴 userToken")
+        token = await deepseek_password_login(email, password)
+
+    err = await deepseek_validate_token(token)
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+    ch = await _upsert_deepseek_channel(request, user, token)
+    return {"ok": True, "method": method, "channel": _public_channel(ch)}
+
+
+# ---------------------------------------------------------------------------
+# 微信扫码登录：服务端无头 Chromium 打开 chat.deepseek.com/sign_in，
+# 把登录二维码截图给前端展示；轮询 localStorage.userToken，扫完自动绑定渠道。
+# ---------------------------------------------------------------------------
+
+_QR_SESSIONS: dict[str, dict[str, Any]] = {}
+QR_TTL = 180.0  # 秒；超时自动关闭浏览器
+_QR_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+)
+
+
+async def _qr_launch() -> dict[str, Any]:
+    """启动无头 Chromium 并打开 DeepSeek 登录页。"""
+    import shutil
+
+    from playwright.async_api import async_playwright
+
+    pw = await async_playwright().start()
+    executable = os.environ.get("REVGATE_CHROMIUM_PATH") or shutil.which("chromium") or shutil.which("chromium-browser")
+    kwargs: dict[str, Any] = {
+        "headless": True,
+        "args": ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-zygote"],
+    }
+    if executable:
+        kwargs["executable_path"] = executable
+    try:
+        browser = await pw.chromium.launch(**kwargs)
+        context = await browser.new_context(viewport={"width": 1100, "height": 820}, locale="zh-CN", user_agent=_QR_UA)
+        page = await context.new_page()
+        await page.goto("https://chat.deepseek.com/sign_in", wait_until="domcontentloaded", timeout=45000)
+        await page.wait_for_timeout(2500)
+        return {"pw": pw, "browser": browser, "context": context, "page": page}
+    except Exception:
+        try:
+            await pw.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+
+
+async def _qr_screenshot(engine: dict[str, Any]) -> str | None:
+    """截取登录二维码卡片（找不到卡片就截整个视口）。返回 data:image/png;base64,..."""
+    page = engine["page"]
+    try:
+        rect = await page.evaluate(
+            """() => {
+              const leaves = [...document.querySelectorAll('*')].filter(
+                (e) => e.children.length === 0 && (e.textContent || '').includes('微信扫码登录')
+              );
+              if (!leaves.length) return null;
+              let el = leaves[0];
+              while (el && el.parentElement) {
+                const r = el.getBoundingClientRect();
+                if (r.width >= 200 && r.height >= 200) break;
+                el = el.parentElement;
+              }
+              if (!el) return null;
+              const r = el.getBoundingClientRect();
+              if (r.width < 150 || r.height < 150) return null;
+              return { x: r.x, y: r.y, width: r.width, height: r.height };
+            }"""
+        )
+        clip = None
+        if isinstance(rect, dict):
+            pad = 6
+            x = max(0, float(rect["x"]) - pad)
+            y = max(0, float(rect["y"]) - pad)
+            w = float(rect["width"]) + pad * 2
+            h = float(rect["height"]) + pad * 2
+            clip = {"x": x, "y": y, "width": w, "height": h}
+        png = await page.screenshot(clip=clip) if clip else await page.screenshot()
+        return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _qr_read_token(engine: dict[str, Any]) -> str:
+    """从页面 localStorage.userToken 读取登录后的 token（未登录返回空串）。"""
+    try:
+        token = await engine["page"].evaluate(
+            """() => {
+              try {
+                const t = window.localStorage.getItem('userToken') || '';
+                return t;
+              } catch (e) { return ''; }
+            }"""
+        )
+        return str(token or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+async def _qr_close(sess: dict[str, Any] | None) -> None:
+    if not sess or sess.get("closed"):
+        return
+    sess["closed"] = True
+    engine = sess.get("engine") or {}
+    for key in ("context", "browser"):
+        obj = engine.get(key)
+        if obj is not None:
+            try:
+                await obj.close()
+            except Exception:  # noqa: BLE001
+                pass
+    pw = engine.get("pw")
+    if pw is not None:
+        try:
+            await pw.stop()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _qr_cleanup_user(user_id: int) -> None:
+    for sid, sess in list(_QR_SESSIONS.items()):
+        if sess.get("user_id") == user_id:
+            _QR_SESSIONS.pop(sid, None)
+            await _qr_close(sess)
+
+
+@router.post("/me/deepseek/qr/start")
+async def deepseek_qr_start(request: Request, user: User = Depends(get_current_user)) -> dict:
+    await _qr_cleanup_user(user.id)
+    try:
+        engine = await _qr_launch()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"启动无头浏览器失败: {e}") from e
+    sid = secrets.token_urlsafe(18)
+    sess = {"id": sid, "user_id": user.id, "created": time.monotonic(), "engine": engine, "closed": False}
+    _QR_SESSIONS[sid] = sess
+    qr = await _qr_screenshot(engine)
+    return {"session_id": sid, "qr": qr, "expires_in": int(QR_TTL)}
+
+
+@router.get("/me/deepseek/qr/{session_id}")
+async def deepseek_qr_poll(request: Request, session_id: str, user: User = Depends(get_current_user)) -> dict:
+    sess = _QR_SESSIONS.get(session_id)
+    if sess is None or sess.get("user_id") != user.id:
+        raise HTTPException(status_code=404, detail="二维码会话不存在或已结束，请重新获取")
+    if time.monotonic() - sess["created"] > QR_TTL:
+        _QR_SESSIONS.pop(session_id, None)
+        await _qr_close(sess)
+        return {"status": "expired"}
+    token = await _qr_read_token(sess["engine"])
+    if len(token) >= 20:
+        _QR_SESSIONS.pop(session_id, None)
+        err = await deepseek_validate_token(token)
+        if err:
+            await _qr_close(sess)
+            return {"status": "error", "message": err}
+        await _qr_close(sess)
+        ch = await _upsert_deepseek_channel(request, user, token)
+        return {"status": "done", "channel": _public_channel(ch)}
+    qr = await _qr_screenshot(sess["engine"])
+    return {"status": "pending", "qr": qr}
+
+
+@router.delete("/me/deepseek/qr/{session_id}")
+async def deepseek_qr_cancel(request: Request, session_id: str, user: User = Depends(get_current_user)) -> dict:
+    sess = _QR_SESSIONS.pop(session_id, None)
+    if sess is not None and sess.get("user_id") == user.id:
+        await _qr_close(sess)
+    return {"ok": True}
 
 
 @router.post("/me/channels/{channel_id}/test")

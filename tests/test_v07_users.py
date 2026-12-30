@@ -183,3 +183,57 @@ def test_console_lets_admin_session_bind_deepseek(client):
     html = (Path(__file__).resolve().parent.parent / "apps/revgate-server/src/revgate_server/static/console.html").read_text(encoding="utf-8")
     assert 'if (MODE === "admin") {' in html  # 只有口令模式被拦
     assert 'const personal = path.startsWith("/me") || path.startsWith("/auth");' in html
+
+
+def test_deepseek_qr_login_flow(app, client, monkeypatch):
+    """扫码登录：start 出二维码 → poll pending → 扫完后读到 userToken → 自动绑定并返回 done。"""
+    from revgate_server import routes_user
+
+    state = {"token": "", "closed": False, "shots": 0}
+
+    async def fake_launch():
+        return {"page": object()}
+
+    async def fake_shot(engine):
+        state["shots"] += 1
+        return "data:image/png;base64,AAAA"
+
+    async def fake_read(engine):
+        return state["token"]
+
+    async def fake_close(sess):
+        state["closed"] = True
+
+    async def fake_validate(token):
+        return None
+
+    monkeypatch.setattr(routes_user, "_qr_launch", fake_launch)
+    monkeypatch.setattr(routes_user, "_qr_screenshot", fake_shot)
+    monkeypatch.setattr(routes_user, "_qr_read_token", fake_read)
+    monkeypatch.setattr(routes_user, "_qr_close", fake_close)
+    monkeypatch.setattr(routes_user, "deepseek_validate_token", fake_validate)
+
+    _register(client, "qrcarol")
+    r = client.post("/api/me/deepseek/qr/start")
+    assert r.status_code == 200, r.text
+    sid = r.json()["session_id"]
+    assert r.json()["qr"].startswith("data:image/png;base64,")
+
+    p1 = client.get(f"/api/me/deepseek/qr/{sid}")
+    assert p1.status_code == 200 and p1.json()["status"] == "pending"
+
+    # 别人拿不到这个会话
+    c2 = TestClient(app)
+    _register(c2, "qrdave")
+    assert c2.get(f"/api/me/deepseek/qr/{sid}").status_code == 404
+
+    # 模拟扫码确认后 localStorage 出现 userToken
+    state["token"] = "tok-from-wechat-scan-1234567890"
+    p2 = client.get(f"/api/me/deepseek/qr/{sid}")
+    assert p2.status_code == 200 and p2.json()["status"] == "done"
+    assert p2.json()["channel"]["type"] == "deepseek-web"
+    assert state["closed"] is True
+    chans = client.get("/api/me/channels").json()["items"]
+    assert len(chans) == 1 and chans[0]["name"] == "deepseek-qrcarol"
+    # 会话已被清理
+    assert client.get(f"/api/me/deepseek/qr/{sid}").status_code == 404

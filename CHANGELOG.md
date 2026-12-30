@@ -1,5 +1,13 @@
 # 变更日志
 
+## v0.7.0 — 2026-12-30
+
+- **站内微信扫码登录 DeepSeek**（更正 v0.6 的错误结论：DeepSeek 登录页确实有「微信扫码登录」，free-one-api 是用真实浏览器 + noVNC 让人扫的）：
+  - 新增 `POST /api/me/deepseek/qr/start`、`GET /api/me/deepseek/qr/{sid}`、`DELETE /api/me/deepseek/qr/{sid}`；
+  - 服务端用 Playwright 启动无头 Chromium 打开 `chat.deepseek.com/sign_in`，截取登录二维码卡片（`微信扫码登录` 区域）返回前端展示，每 2 秒轮询刷新二维码；读到页面 `localStorage.userToken` 即自动校验并绑定/更新归属该用户的 `deepseek-web` 渠道，随后关闭浏览器；会话 3 分钟过期，按用户隔离。
+  - 控制台「我的 DeepSeek」升级为三种方式：① 微信扫码登录（推荐）② 邮箱密码 ③ 粘贴 userToken。
+  - Dockerfile 安装 `chromium` + `fonts-noto-cjk`（镜像变大一些），新增依赖 `playwright`，环境变量 `REVGATE_CHROMIUM_PATH`（默认自动找 chromium）。
+
 ## v0.6.3 — 2026-12-30
 
 - **管理员账号也能绑定/使用自己的 DeepSeek**：控制台「我的 DeepSeek」此前对 `role=admin` 账号误显示“管理员视图”不让绑；现在只有「管理员口令」模式被拦，用账号密码登录的管理员可正常在站内登录 DeepSeek、建归属自己的渠道并用自己的令牌调用。

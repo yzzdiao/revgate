@@ -1,6 +1,6 @@
 [project]
 name = "revgate-server"
-version = "0.6.3"
+version = "0.7.0"
 description = "RevGate HTTP 服务：OpenAI 兼容接口 + 管理 API + 管理台"
 requires-python = ">=3.11"
 dependencies = [
@@ -8,6 +8,7 @@ dependencies = [
     "revgate-adapters",
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
+    "playwright>=1.48",
 ]
 
 [tool.uv.sources]
