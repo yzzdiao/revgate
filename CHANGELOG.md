@@ -11,7 +11,8 @@
 - 工具提示瘦身：`build_tool_instructions` 默认紧凑模式（`- name(a:string,b?:integer): 描述`，描述截 160 字），并设 12000 字符总预算，超出的工具只列名字；渠道配置 `tool_instructions: "full"` 可回到完整 JSON Schema。
 - 判定修正：`input_exceeds_limit` / `context length` 这类**客户端请求问题不再计为渠道故障**，避免把健康渠道标记成不健康（新增 `service.is_client_side_error`）。
 - token 掉登录时给出可操作提示：上游回 `INVALID_TOKEN` / `Authorization Failed`（账号被登出/风控）时，报错翻译为「渠道账号已在 DeepSeek 侧登出，请到控制台「我的 DeepSeek」重新扫码登录」，不再只吐一行上游原文；
-- 测试 116 个全绿（新增压缩/重试/紧凑提示/故障判定/token 提示 6 个用例）。
+- - 无可用渠道时带出原因：错误信息里附「已匹配到但当前不可用的渠道：xxx：<最近一次失败原因>」，不再只回一句 `没有可用渠道支持模型`，可直接看出是渠道掉了、还是被停用；
+- 测试 117 个全绿（新增压缩/重试/紧凑提示/故障判定/token 提示/不可用原因 7 个用例）。
 
 ## v0.8.1
 

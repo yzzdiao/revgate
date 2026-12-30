@@ -198,7 +198,24 @@ class GatewayService:
             c.healthy and self._channel_allowed(c, key) and channel_accepts_model(c, model)
             for c in channels
         ):
-            raise NoChannelError(f"没有可用渠道支持模型 {model}")
+            raise NoChannelError(f"没有可用渠道支持模型 {model}{self._unhealthy_hint(channels, model, key)}")
+
+    @staticmethod
+    def _unhealthy_hint(channels: list[Channel], model: str, key: ApiKey | None) -> str:
+        """没有可用渠道时，把「本来是支持的渠道为什么不能用」的原因带出来，方便直接修。"""
+        notes: list[str] = []
+        for c in channels:
+            if not channel_accepts_model(c, model):
+                continue
+            if c.healthy:
+                continue
+            reason = (c.last_error or "").strip().replace("\n", " ")
+            if len(reason) > 160:
+                reason = reason[:160] + "…"
+            notes.append(f"{c.name}：{reason or '不健康（原因未记录）'}")
+        if not notes:
+            return ""
+        return "（已匹配到但当前不可用的渠道：" + "；".join(notes[:3]) + "。修好后可在管理台点「测试/启用」恢复）"
 
     # ---------------- 转发 ----------------
     async def chat_stream(self, key: ApiKey, req: ChatRequest) -> AsyncIterator[Delta]:
@@ -227,7 +244,7 @@ class GatewayService:
                     "但所有候选渠道既没有原生 function call，也没有开启工具调用模拟。"
                     "可换个支持 tools 的模型，或在渠道配置里设置 tool_emulation: true"
                 )
-            raise NoChannelError(f"没有可用渠道支持模型 {req.model}")
+            raise NoChannelError(f"没有可用渠道支持模型 {req.model}{self._unhealthy_hint(channels, req.model, key)}")
 
         candidates = []
         for ch in all_candidates:

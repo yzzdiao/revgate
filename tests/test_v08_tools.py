@@ -199,6 +199,24 @@ async def test_token_expired_turns_into_actionable_error():
     assert "重新扫码登录" in str(ei.value)
 
 
+def test_unhealthy_channel_reason_surfaces_in_error():
+    from types import SimpleNamespace
+
+    from revgate_core.service import GatewayService
+
+    ch = SimpleNamespace(
+        name="deepseek-杨宗保",
+        healthy=False,
+        enabled=True,
+        models='["deepseek-chat"]',
+        model_mapping="{}",
+        last_error="deepseek-web 渠道账号已在 DeepSeek 侧登出（userToken 失效）",
+        owner_id=1,
+    )
+    hint = GatewayService._unhealthy_hint([ch], "deepseek-chat", None)
+    assert "deepseek-杨宗保" in hint and "登出" in hint
+
+
 def test_auth_error_gets_actionable_hint():
     from revgate_adapters.deepseek_web import TOKEN_EXPIRED_HINT, is_auth_error
 
