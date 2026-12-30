@@ -74,6 +74,43 @@ class MockHangAdapter(Adapter):
         yield Delta(finish_reason="stop")
 
 
+@register_adapter
+class MockToolsAdapter(Adapter):
+    """仅测试用：模拟 DeepSeek 式「思考 + 工具调用」，并记录最近一次收到的内部请求。"""
+
+    type_name = "mock-tools"
+    description = "思考 + 工具调用（仅测试）"
+    config_template = {"models": ["tool-model"]}
+    last_request: ChatRequest | None = None
+
+    def supported_models(self) -> list[str]:
+        return list(self.config.get("models") or ["tool-model"])
+
+    async def test(self) -> tuple[bool, str]:
+        return True, "ok"
+
+    async def chat(self, req: ChatRequest) -> AsyncIterator[Delta]:
+        type(self).last_request = req
+        last_text = ""
+        for m in reversed(req.messages):
+            if m.get("role") == "user":
+                last_text = str(m.get("content") or "")
+                break
+        yield Delta(reasoning="先思考一下")
+        if "call_tool" in last_text:
+            # 流式工具调用片段：第一片带 id/name，后续片只带 arguments
+            yield Delta(tool_calls=[{
+                "index": 0, "id": "call_abc123", "type": "function",
+                "function": {"name": "get_weather", "arguments": ""},
+            }])
+            yield Delta(tool_calls=[{"index": 0, "function": {"arguments": '{"city":'}}])
+            yield Delta(tool_calls=[{"index": 0, "function": {"arguments": '"南京"}'}}])
+            yield Delta(finish_reason="tool_calls", usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})
+        else:
+            yield Delta(content="done: " + last_text)
+            yield Delta(finish_reason="stop", usage={"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7})
+
+
 ADMIN_TOKEN = "test-admin-token"
 
 

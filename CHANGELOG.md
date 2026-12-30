@@ -1,5 +1,38 @@
 # 变更日志
 
+## v0.3.0 — 2026-12-30
+
+面向「主要用途：反代 DeepSeek 官方 API」的一次能力补齐（含 Claude Code 这类带 `tools` 的 Anthropic 客户端直连）。
+
+### 新增
+- **`deepseek` 专用适配器**（`revgate_adapters/deepseek.py`，继承 `openai-compat`）：
+  - 默认 `base_url=https://api.deepseek.com/v1`（只填 `https://api.deepseek.com` 自动补 `/v1`），默认模型 `["deepseek-flash", "deepseek-v4-pro"]`，渠道只填 `api_key` 即可用；
+  - 渠道级默认 `thinking: {"type": "enabled"}`、`reasoning_effort: "high"`（渠道 config 未写时生效，写了以渠道为准；请求显式带 `thinking`/`reasoning_effort` 时以请求为准；渠道写 `thinking: null` 可关闭默认注入）；
+  - 复用 `OpenAICompatAdapter` 的 SSE/整包 JSON 解析，流式与非流式 `tool_calls`、`reasoning_content` 均能解析。
+- **`Delta.tool_calls` 与 `merge_tool_call_fragments`**（`revgate-core`）：统一承载 OpenAI 流式 `delta.tool_calls` 片段；`OpenAICompatAdapter` 流式/非流式都会产出 `tool_calls`；解析 `finish_reason`。
+- **OpenAI `/v1/chat/completions` 工具透传**：流式 `delta.tool_calls` 原样下发并在末尾聚合校验；非流式拼出 `message.tool_calls`（无正文时 `content=null`，`finish_reason=tool_calls`）；**带 `tools`/`functions` 的请求跳过响应缓存**（工具结果依赖外部执行，缓存语义不成立）。
+- **Anthropic `/v1/messages` 工具调用与思考块**：
+  - 请求翻译：`tools` → OpenAI `function` 工具（跳过无 `input_schema` 的服务端内置工具）；`tool_choice`（`auto`/`any→required`/`tool→指定函数`/`none`）；assistant `tool_use` 块 → `tool_calls`；user `tool_result` 块 → `role:"tool"` 消息（剩余 text 合并成紧随其后的 user 消息）；assistant `thinking` 块 → `reasoning_content`；带 `tool_use` 但缺 thinking 块时按 `gateway.inject_reasoning_content`（默认 `true`）补 `reasoning_content: ""`（DeepSeek 带 tools 强制要求回传，缺失 400）；
+  - `thinking` → DeepSeek `thinking: {"type":"enabled"/"disabled"}`；`output_config.effort` → `reasoning_effort`（`medium` 归一到 `high`）；
+  - 响应翻译（非流式）：`reasoning_content` → `thinking` 块（带确定性合成 `signature`），`tool_calls` → `tool_use` 块（`input` 解析自 JSON 字符串，非法 JSON 兜底为 `{"__raw_arguments__": ...}`），无正文不输出空 text 块；`stop_reason` 映射 `tool_calls→tool_use`；
+  - 响应翻译（流式）：`_AnthropicStreamState` 状态机按到达顺序切块 —— `thinking`（`thinking_delta` + 收尾 `signature_delta`）→ `text`（`text_delta`）→ `tool_use`（`input_json_delta`，多工具依次成块），`content_block_stop` 顺序收尾，最后 `message_delta` + `message_stop`；带 tools 跳过缓存。
+- **`web-session` 模板**：`_extract_delta` 增加 `tool_calls` 透传。
+- **配置**：`gateway.inject_reasoning_content`（默认 `true`）；`config.example.yaml` 增加 `deepseek` 适配器预设。
+- **文档**：新增 [docs/deepseek.md](docs/deepseek.md)（反代 DeepSeek 的部署配置、多 Key 渠道轮询、Claude Code 接入 `/v1/messages`、OrcaTerm AI 自然语言部署指令）。
+
+### 变更
+- `gateway.first_token_timeout` 等既有行为不变；版本号统一升至 `0.3.0`。
+- `/v1/messages` 不再拒绝 `tools`（v0.2 的 400 占位逻辑移除，对应旧测试改为 v0.3 工具/思考块测试）。
+
+### 测试
+- 测试数 44 → 56：新增 `tests/test_v03.py`（13 个）覆盖：工具片段合并、Anthropic 请求翻译（tools/tool_choice/thinking/tool_use/tool_result/reasoning_content 补齐与开关）、OpenAI 工具非流式与流式透传、带 tools 跳过缓存但普通请求仍命中缓存、Anthropic 思考块 + 工具非流式、Anthropic 思考块 + 工具流式事件序列（块 index、thinking_delta、signature_delta、input_json_delta、stop_reason）、多轮 tool_result 回传后 `reasoning_content` 还原、纯文本回归、`deepseek` 适配器注册/默认值/`/v1` 自动补全/MockTransport 流式与整包 JSON。
+
+### 已知限制
+- 工具调用流式交错：同一时刻多个并行工具调用若上游交错下发片段，当前状态机按顺序成块（DeepSeek 实测顺序下发，不受影响）。
+- Anthropic 请求里的 `image` 块仍以 `[image]` 占位（尚未做 OpenAI `image_url` 转换）；DeepSeek 本地/中转部署如需看图（`deepseek-flash` 支持图像）需后续版本补齐。
+- 合成 `signature` 不经校验，客户端原样回传即可；未验证所有第三方 Anthropic 客户端对非空 signature 的兼容性（**未验证**）。
+- 其余同 v0.2：Postgres、Docker 未在真实环境验证（**未验证**）；RPM/并发计数单进程内存态。
+
 ## v0.2.0 — 2026-12-29
 
 ### 新增

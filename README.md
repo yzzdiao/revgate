@@ -1,10 +1,11 @@
 # RevGate
 
-自研的 LLM 网关（OpenAI + Anthropic 双协议入口 + 可插拔适配器）：把多个上游（OpenAI 兼容服务、网页会话型逆向接口……）统一成标准 `/v1/chat/completions` 与 `/v1/messages`，自带渠道管理、API Key 配额与限速、响应缓存、失败切换、心跳巡检、用量统计和管理台。
+自研的 LLM 网关（OpenAI + Anthropic 双协议入口 + 可插拔适配器，原生适配反代 DeepSeek）：把多个上游（OpenAI 兼容服务、网页会话型逆向接口……）统一成标准 `/v1/chat/completions` 与 `/v1/messages`，自带渠道管理、API Key 配额与限速、响应缓存、失败切换、心跳巡检、用量统计和管理台。
 
 - 定位上对标 [RockChinQ/free-one-api](https://github.com/RockChinQ/free-one-api)，但是 **clean-room 重写**，不复制其任何代码：free-one-api 是 AGPL-3.0（对外提供服务即触发传染），本项目用 MIT，方便你长期迭代、闭源、商用。
 - 技术栈：Python 3.12 + FastAPI + SQLAlchemy 2（async）+ Alembic + uv workspace + pytest。
-- 当前版本 **v0.2.0**，44 个测试全绿，已用真实进程冒烟验证过 OpenAI / Anthropic 双协议的流式与非流式链路。
+- 当前版本 **v0.3.0**，56 个测试全绿，已用真实进程冒烟验证过 OpenAI / Anthropic 双协议的流式与非流式链路。
+- **主要用途：反代 DeepSeek 官方 API**（`deepseek` 适配器 + Claude Code 经 `/v1/messages` 直连带 tools/thinking，部署步骤见 [docs/deepseek.md](docs/deepseek.md)）。
 
 ## 和 free-one-api 的差异
 
@@ -16,7 +17,7 @@
 | 失败切换 | 只有心跳自动禁用 | **热路径失败自动切下一候选** + **首 token 超时切换** + 心跳巡检，三保险 |
 | 负载均衡 | 有 | 优先级分层 + **同层平滑加权轮询（weight）** |
 | 渠道并发保护 | 无 | **max_concurrency**，忙时自动跳过该候选 |
-| 协议 | OpenAI SSE | OpenAI `/v1/chat/completions` + **Anthropic `/v1/messages`**（流式/非流式） |
+| 协议 | OpenAI SSE | OpenAI `/v1/chat/completions` + **Anthropic `/v1/messages`**（流式/非流式，含 tools / thinking 双向映射） |
 | 额度与限速 | 无 | Key 级 **tokens 配额** + **RPM 滑动窗口限速**，超限 429 |
 | 响应缓存 | 无 | 相同请求 TTL 内直接复用（命中不记日志、不耗额度），流式命令式可命中重放 |
 | 用量统计 | 无 | 按日 / 按 Key / 按渠道聚合 tokens |
@@ -73,6 +74,7 @@ revgate/
 │   └── revgate-adapters/          # 内置适配器
 │       └── src/revgate_adapters/
 │           ├── openai_compat.py   # 正规渠道：任意 OpenAI 兼容上游直通
+│           ├── deepseek.py        # DeepSeek 官方专用（默认 base_url/models/thinking/reasoning_effort）
 │           ├── web_session.py     # 网页会话型逆向适配器「模板」
 │           └── mock_echo.py       # 本地回显，联调/测试用
 ├── apps/
@@ -85,9 +87,9 @@ revgate/
 │           ├── schemas.py
 │           └── static/admin.html  # 单文件管理台
 ├── examples/custom_relay.py       # 自定义插件适配器示例
-├── docs/{architecture,adapter-guide}.md
+├── docs/{architecture,adapter-guide,deepseek}.md
 ├── CHANGELOG.md
-└── tests/                         # 44 个测试
+└── tests/                         # 56 个测试
 ```
 
 ## 快速开始
@@ -126,7 +128,7 @@ msg = client.messages.create(
 print(msg.content[0].text)
 ```
 
-`/v1/messages` 支持：`system`（字符串/块数组）、`messages` 的 `text` 块、`temperature/top_p/max_tokens/stop_sequences`、`stream`；`tools/tool_choice` 暂不支持（返回 400，见路线图）。`stop_reason` 做映射：`stop→end_turn`、`length→max_tokens`。
+`/v1/messages` 支持：`system`（字符串/块数组）、`messages` 的 `text` 块、`temperature/top_p/max_tokens/stop_sequences`、`stream`、**`tools/tool_choice`**（`tool_use`↔`tool_calls`、`tool_result`↔`role:"tool"`）、**`thinking` 块**（↔ 上游 `reasoning_content`，带合成 `signature` 供客户端原样回传）以及 `thinking`/`output_config.effort` → DeepSeek `thinking`/`reasoning_effort`。`stop_reason` 映射：`stop→end_turn`、`length→max_tokens`、`tool_calls→tool_use`。带 `tools` 的请求**不参与响应缓存**。
 
 **curl 流式**
 
@@ -145,6 +147,7 @@ curl -N http://127.0.0.1:3000/v1/chat/completions \
 | `database.url` | 默认 sqlite；换 Postgres 用 `postgresql+asyncpg://...`（需装 `revgate-core[postgres]`） |
 | `watchdog.*` | 心跳巡检开关、周期、单渠道超时、连续失败摘除阈值 |
 | `gateway.first_token_timeout` | 首 token 超时秒数（默认 30，0=不限）；超时即判该渠道失败并切下一个 |
+| `gateway.inject_reasoning_content` | 默认 `true`：Anthropic→OpenAI 翻译时给带 `tool_calls` 的历史 assistant 消息补 `reasoning_content`（DeepSeek 带 tools 强制要求回传，缺失 400）；上游严格拒绝未知字段时设 `false` |
 | `cache.enabled / ttl / max_items` | 响应缓存开关、TTL 秒数、容量上限（LRU 淘汰） |
 | `plugins` | 额外适配器模块 dotted path 列表；`POST /admin/api/adapters/reload` 可热重载 |
 | `adapters.<type>` | 每个适配器类型的全局默认配置，渠道自身 config 覆盖它 |
@@ -202,8 +205,8 @@ location /revgate/ {
 ## 路线图
 
 - **v0.1**：OpenAI 兼容接口、渠道/Key/日志、失败切换、心跳巡检、管理台、3 个内置适配器
-- **v0.2（当前）**：Anthropic `/v1/messages`、响应缓存、Key 配额与 RPM、渠道并发上限、首 token 超时切换、平滑加权轮询、用量统计、Alembic 迁移 + Postgres 预留、适配器热重载、管理台升级
-- **v0.3**：工具调用（OpenAI `tools/tool_calls` 与 Anthropic `tools` 的翻译与回流）、Anthropic `thinking` 块 / OpenAI `reasoning_content` 的流式映射
+- **v0.2**：Anthropic `/v1/messages`、响应缓存、Key 配额与 RPM、渠道并发上限、首 token 超时切换、平滑加权轮询、用量统计、Alembic 迁移 + Postgres 预留、适配器热重载、管理台升级
+- **v0.3（当前）**：工具调用（OpenAI `tool_calls` 透传 + Anthropic `tools`/`tool_use`/`tool_result` 双向翻译，流式/非流式）、Anthropic `thinking` 块 ↔ `reasoning_content` 流式映射、`deepseek` 专用适配器（默认参数/思考配置/自动补 `/v1`）、带 tools 跳过缓存
 - **v0.4**：多节点部署（共享 Postgres + 分布式 RPM）、Prometheus 指标、日志导出与按 Key 计费账单
 - **v0.5**：管理台体验升级（渠道配置表单化、图表）、AES 加密存储渠道凭据
 

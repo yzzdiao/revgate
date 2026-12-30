@@ -28,7 +28,7 @@ class MyAdapter(Adapter):
 要点：
 
 - `chat` 必须是**异步生成器**（函数体里有 `yield`）；失败直接 `raise AdapterError("原因")`，服务层会捕获、记状态、触发失败切换。
-- `Delta` 字段：`content`（正文片段）、`reasoning`（思考过程，会映射为 `reasoning_content`）、`finish_reason`、`usage`、`model`。没有内容可 yield 时不要 yield 空 Delta。
+- `Delta` 字段：`content`（正文片段）、`reasoning`（思考过程，会映射为 `reasoning_content`）、`tool_calls`（OpenAI 流式 `delta.tool_calls` 片段原样透传，`index` 标识第几个调用，`function.arguments` 按片段累加）、`finish_reason`、`usage`、`model`。没有内容可 yield 时不要 yield 空 Delta。
 - 适配器是**每次请求新建实例**的（`build_adapter`），无状态；需要复用连接池时可做实例级 client，但不要在实例上存会话状态。
 - `test()` 返回 `(False, msg)` 而不是抛异常——抛异常也会被 watchdog 兜住，但自己返回更可控、错误信息更干净。
 - 配置来源：`config.yaml.adapters[type]`（全局默认）被 `channel.config`（渠道级）覆盖后传入 `__init__(self, config)`。
@@ -77,6 +77,7 @@ assert "".join(d.content or "" for d in deltas) == "hi"
 | type | 用途 | 关键配置 |
 |---|---|---|
 | `openai-compat` | 任意 OpenAI 兼容上游（正规渠道） | `base_url`, `api_key`, `models`, `timeout` |
+| `deepseek` | DeepSeek 官方专用（继承 openai-compat，默认思考参数；反代 DeepSeek 首选） | `api_key`（必填）, `base_url`, `models`, `thinking`, `reasoning_effort`, `timeout` |
 | `web-session` | 网页会话型逆向模板（改造成具体站点） | `base_url`, `path`, `token`, `headers`, `models` |
 | `mock-echo` | 本地回显，联调/测试 | `models`, `prefix` |
 | `my-relay` | `examples/custom_relay.py` 示例插件 | `base_url`, `api_key`, `extra_headers`, `models` |

@@ -65,9 +65,35 @@ class Delta:
 
     content: str | None = None
     reasoning: str | None = None
+    # OpenAI 流式 delta.tool_calls 原样片段：{"index":0,"id":"call_x","type":"function","function":{"name":"...","arguments":"..."}}
+    # 名称一般只在第一个片段出现，arguments 按片段累加
+    tool_calls: list[dict[str, Any]] | None = None
     finish_reason: str | None = None
     usage: dict[str, int] | None = None
     model: str | None = None
+
+    def has_payload(self) -> bool:
+        return any((self.content, self.reasoning, self.tool_calls, self.finish_reason, self.usage))
+
+
+def merge_tool_call_fragments(acc: list[dict[str, Any]], fragments: list[dict[str, Any]]) -> None:
+    """把流式的 tool_calls 片段按 index 合并进 acc（OpenAI message.tool_calls 形态）。"""
+    for f in fragments or []:
+        idx = int(f.get("index", 0) or 0)
+        while len(acc) <= idx:
+            acc.append({"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+        item = acc[idx]
+        if f.get("id"):
+            item["id"] = f["id"]
+        if f.get("type"):
+            item["type"] = f["type"]
+        fn = f.get("function") or {}
+        name = fn.get("name")
+        if name and not item["function"]["name"]:
+            item["function"]["name"] = name
+        args = fn.get("arguments")
+        if args:
+            item["function"]["arguments"] += args
 
 
 class Adapter(ABC):

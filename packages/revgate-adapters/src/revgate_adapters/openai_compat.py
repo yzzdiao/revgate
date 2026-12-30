@@ -39,6 +39,10 @@ class OpenAICompatAdapter(Adapter):
         # _transport 仅供测试注入 httpx.MockTransport，生产配置不会出现
         return httpx.AsyncClient(timeout=timeout, transport=self.config.get("_transport"))
 
+    def _build_payload(self, req: ChatRequest) -> dict[str, Any]:
+        """请求体构造钩子：子类可覆盖做参数适配。默认原样透传（含 extra 里的 tools/thinking 等）。"""
+        return req.to_openai_payload()
+
     async def test(self) -> tuple[bool, str]:
         try:
             async with self._client() as client:
@@ -50,7 +54,7 @@ class OpenAICompatAdapter(Adapter):
             return False, f"{e.__class__.__name__}: {e}"
 
     async def chat(self, req: ChatRequest) -> AsyncIterator[Delta]:
-        payload: dict[str, Any] = req.to_openai_payload()
+        payload: dict[str, Any] = self._build_payload(req)
         payload["stream"] = True
         url = f"{self._base_url()}/chat/completions"
 
@@ -87,9 +91,17 @@ class OpenAICompatAdapter(Adapter):
     def _delta_from_non_stream(obj: dict[str, Any]) -> Delta:
         choice = (obj.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
+        tool_calls = None
+        if msg.get("tool_calls"):
+            # 非流式回包里的 tool_calls 转成带 index 的片段形态，方便上层统一走合并逻辑
+            tool_calls = [
+                {"index": i, "id": tc.get("id", ""), "type": tc.get("type", "function"), "function": tc.get("function") or {}}
+                for i, tc in enumerate(msg["tool_calls"])
+            ]
         return Delta(
             content=msg.get("content"),
             reasoning=msg.get("reasoning_content"),
+            tool_calls=tool_calls,
             finish_reason=choice.get("finish_reason", "stop"),
             usage=obj.get("usage"),
             model=obj.get("model"),
@@ -103,10 +115,11 @@ class OpenAICompatAdapter(Adapter):
             d = Delta(
                 content=delta.get("content"),
                 reasoning=delta.get("reasoning_content"),
+                tool_calls=delta.get("tool_calls"),
                 finish_reason=choice.get("finish_reason"),
                 model=obj.get("model"),
             )
-            if d.content is not None or d.reasoning is not None or d.finish_reason:
+            if d.has_payload() and (d.content is not None or d.reasoning is not None or d.tool_calls or d.finish_reason):
                 out.append(d)
         if obj.get("usage"):
             out.append(Delta(usage=obj["usage"], model=obj.get("model")))

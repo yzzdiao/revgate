@@ -88,11 +88,48 @@ v0.1 用 `Base.metadata.create_all` 建表；v0.3 接 Alembic 迁移（届时 `D
 | `messages[].content` 数组 | 只取 `type=text` 块拼接；`image` → `[image]` 占位 |
 | `stop_sequences` | `extra["stop"]` |
 | `stop_reason` | stop→`end_turn`、length→`max_tokens`、tool_calls→`tool_use` |
-| `tools/tool_choice` | 暂不支持 → 400 `invalid_request_error` |
-| 流式事件 | `message_start` → `content_block_start(0)` → N×`content_block_delta(text_delta)` → `content_block_stop` → `message_delta(stop_reason, usage)` → `message_stop` |
+| `tools/tool_choice` | v0.3：`input_schema`→`parameters`、`any→required`、`tool→{"type":"function","function":{"name"}}`（跳过服务端内置工具） |
+| 流式事件 | `message_start` → 逐块 `content_block_start`/`content_block_delta`/`content_block_stop`（thinking / text / tool_use 各自成块）→ `message_delta(stop_reason, usage)` → `message_stop` |
 
 ### 热重载
 `reload_adapters(extra_modules)`：收集注册表中所有类的 `__module__` + `config.plugins`，置 `_RELOADING=True` 后 `importlib.reload`（未导入的走 `import_module`），期间 `register_adapter` 允许同名覆盖新类。适配器每请求实例化，所以下一次请求即用新实现；渠道数据不受影响。
 
 ### Alembic
 `Database.init()` → 线程内 `command.upgrade(cfg, "head")`（在 `asyncio.to_thread` 里跑，因为 async env.py 内部自己 `asyncio.run`）。`env.py` URL 优先级：程序设置的 `sqlalchemy.url` > 环境变量 `REVGATE_DATABASE_URL` > 默认 sqlite。全量 `render_as_batch=True`，方便 sqlite 改列。
+## 7. v0.3 新增链路细节（反代 DeepSeek）
+
+### 统一 Delta 协议
+- `Delta.tool_calls` 承载 OpenAI 流式 `delta.tool_calls` 片段（`index` + `id/type/function.name/function.arguments`）。
+- `merge_tool_call_fragments(acc, fragments)` 按 `index` 聚合：首个片段通常带 `id/name`，后续片段只带 `arguments` 追加；非流式整包 JSON 的 `message.tool_calls` 会被适配器转成带 `index` 的片段形态，上层走同一合并逻辑。
+
+### OpenAI 入口
+- 流式：`delta` 同时可含 `content` / `reasoning_content` / `tool_calls`；末尾 chunk 的 `finish_reason` 缺省时按 `tool_calls` 聚合结果兜底为 `tool_calls`。
+- 非流式：`message.tool_calls` 为聚合结果；无正文时 `content=null`。
+- 缓存：`payload.tools || payload.functions` 存在时 `cache_key=None`（跳过查/写缓存）。
+
+### Anthropic 入口 → OpenAI 内部请求
+| Anthropic 请求 | 转换 |
+|---|---|
+| `system` | 首条 `role:"system"` message |
+| assistant `thinking` 块 | `reasoning_content`（拼接） |
+| assistant `tool_use` 块 | `tool_calls[{id, type:"function", function:{name, arguments: json(input)}}]`；无正文时 `content:null` |
+| assistant 有 `tool_calls` 无 thinking | 默认补 `reasoning_content: ""`（`gateway.inject_reasoning_content`），满足 DeepSeek 带 tools 的回传要求 |
+| user `tool_result` 块 | 按顺序转 `role:"tool"` 消息（`tool_call_id=tool_use_id`），同消息剩余 text 合并成紧随其后的 `role:"user"` |
+| `tools` | `[{type:"function", function:{name, description?, parameters: input_schema}}]`，跳过无 `input_schema` 的服务端内置工具 |
+| `tool_choice` | `auto→"auto"`、`any→"required"`、`tool→{"type":"function","function":{"name"}}`、`none→"none"` |
+| `thinking` | `enabled/adaptive/auto → {"type":"enabled"}`，`disabled/none → {"type":"disabled"}` |
+| `output_config.effort` | `reasoning_effort`（`medium→high`，其余透传 low/high/max） |
+| 带 `tools` | 跳过缓存 |
+
+### OpenAI 上游响应 → Anthropic 响应
+- 非流式：`content` 块顺序 `[thinking?, text?, tool_use...]`；`tool_use.input` 由 `function.arguments` JSON 解析得到；无正文且只有工具调用时不出空 text 块；`stop_reason`：`tool_calls→tool_use`。
+- 流式 `_AnthropicStreamState`：
+  - 当前块与目标类型不一致时先 `content_block_stop`（thinking 块收尾前追加一条 `signature_delta`，值为 `revgate-`+sha256 前 32 hex 的确定性签名）；
+  - 新块 `content_block_start`（thinking / text / tool_use 三种，`index` 从 0 递增）；
+  - `reasoning→thinking_delta`、`content→text_delta`、`tool_calls` 片段→`input_json_delta`（按 OpenAI tool `index` 映射到独立块，多工具依次开块）；
+  - 结束：关闭当前块 → `message_delta(stop_reason, usage)` → `message_stop`；异常时以 `event: error` 收尾。
+- 缓存重放：`_replay_stream` 复用同一个状态机把缓存文本/思考按块重放。
+
+### deepseek 适配器
+- 继承 `OpenAICompatAdapter`，只覆盖 `_base_url`（`https://api.deepseek.com` 自动补 `/v1`）、`supported_models`（默认 `deepseek-flash`/`deepseek-v4-pro`）、`_build_payload`（缺省注入 `thinking:{"type":"enabled"}` 与 `reasoning_effort:"high"`，请求显式值优先）。
+- 上游 4xx/5xx 由父类抛 `AdapterError("上游 HTTP <code>: <body 前 500 字>")`，便于看到 DeepSeek 的 400 原始错误（如 reasoning_content 缺失）。

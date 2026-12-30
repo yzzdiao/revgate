@@ -80,6 +80,7 @@ class WebSessionAdapter(Adapter):
             return Delta(
                 content=delta.get("content"),
                 reasoning=delta.get("reasoning_content"),
+                tool_calls=delta.get("tool_calls"),
                 finish_reason=c0.get("finish_reason"),
                 usage=obj.get("usage"),
                 model=obj.get("model"),
@@ -130,5 +131,5 @@ class WebSessionAdapter(Adapter):
                     if err := obj.get("error"):
                         raise AdapterError(str(err))
                     d = self._extract_delta(obj)
-                    if d.content is not None or d.reasoning is not None or d.finish_reason or d.usage:
+                    if d.content is not None or d.reasoning is not None or d.tool_calls or d.finish_reason or d.usage:
                         yield d

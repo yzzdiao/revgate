@@ -6,6 +6,7 @@ from .adapter import (
     get_adapter_class,
     list_adapters,
     load_plugins,
+    merge_tool_call_fragments,
     register_adapter,
     reload_adapters,
 )
@@ -59,6 +60,7 @@ __all__ = [
     "load_plugins",
     "make_cache_key",
     "mask_key",
+    "merge_tool_call_fragments",
     "new_api_key",
     "register_adapter",
     "reload_adapters",

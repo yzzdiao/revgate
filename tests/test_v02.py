@@ -91,19 +91,6 @@ def test_anthropic_stream(client, make_channel, make_key):
     assert delta_event["usage"]["output_tokens"] > 0
 
 
-def test_anthropic_rejects_tools_for_now(client, make_channel, make_key):
-    make_channel("echo")
-    key = make_key()
-    r = client.post(
-        "/v1/messages",
-        headers={"x-api-key": key},
-        json={"model": "mock-gpt", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}],
-              "tools": [{"name": "t", "input_schema": {"type": "object"}}]},
-    )
-    assert r.status_code == 400
-    assert r.json()["type"] == "error"
-
-
 def test_anthropic_bad_key_uses_error_shape(client, make_channel):
     make_channel("echo")
     r = client.post(

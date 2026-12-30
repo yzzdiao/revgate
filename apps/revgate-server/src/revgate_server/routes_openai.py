@@ -1,4 +1,4 @@
-"""OpenAI 兼容接口：/v1/models、/v1/chat/completions（流式 + 非流式 + 响应缓存 + 配额/限流）。"""
+"""OpenAI 兼容接口：/v1/models、/v1/chat/completions（流式 + 非流式 + tools + 响应缓存 + 配额/限流）。"""
 from __future__ import annotations
 
 import json
@@ -19,6 +19,7 @@ from revgate_core import (
     ServiceBusyError,
     UpstreamError,
     make_cache_key,
+    merge_tool_call_fragments,
 )
 
 router = APIRouter(prefix="/v1")
@@ -73,10 +74,16 @@ def _completion_body(
     reasoning: str,
     finish_reason: str,
     usage: dict | None,
+    tool_calls: list[dict] | None = None,
 ) -> dict:
     message: dict[str, Any] = {"role": "assistant", "content": content}
     if reasoning:
         message["reasoning_content"] = reasoning
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+        if not content:
+            # 与 OpenAI 行为一致：只有工具调用没有正文时 content 为 null
+            message["content"] = None
     return {
         "id": cmpl_id,
         "object": "chat.completion",
@@ -124,8 +131,10 @@ async def chat_completions(request: Request, key: ApiKey = Depends(require_api_k
     cmpl_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
 
+    # 带工具调用的请求不走缓存（结果依赖外部工具执行，缓存语义不成立）
+    has_tools = bool(payload.get("tools") or payload.get("functions"))
     cache = getattr(request.app.state, "cache", None)
-    cache_key = make_cache_key(payload) if cache is not None else None
+    cache_key = make_cache_key(payload) if (cache is not None and not has_tools) else None
     cached = cache.get(cache_key) if (cache is not None and cache_key) else None
 
     if cached is not None:
@@ -155,27 +164,32 @@ async def chat_completions(request: Request, key: ApiKey = Depends(require_api_k
             usage: dict | None = None
             parts: list[str] = []
             reasoning_parts: list[str] = []
+            tool_calls_acc: list[dict] = []
             ok = False
             try:
                 yield f"data: {json.dumps(_chunk_body(cmpl_id, created, model, {'role': 'assistant', 'content': ''}), ensure_ascii=False)}\n\n"
                 async for d in service.chat_stream(key, req):
                     if d.model:
                         model = d.model
-                    if d.content is not None or d.reasoning is not None:
-                        delta = {}
-                        if d.content is not None:
-                            delta["content"] = d.content
-                            parts.append(d.content)
-                        if d.reasoning is not None:
-                            delta["reasoning_content"] = d.reasoning
-                            reasoning_parts.append(d.reasoning)
+                    delta: dict[str, Any] = {}
+                    if d.content is not None:
+                        delta["content"] = d.content
+                        parts.append(d.content)
+                    if d.reasoning is not None:
+                        delta["reasoning_content"] = d.reasoning
+                        reasoning_parts.append(d.reasoning)
+                    if d.tool_calls:
+                        merge_tool_call_fragments(tool_calls_acc, d.tool_calls)
+                        delta["tool_calls"] = d.tool_calls
+                    if delta:
                         yield f"data: {json.dumps(_chunk_body(cmpl_id, created, model, delta), ensure_ascii=False)}\n\n"
                     if d.finish_reason:
                         finish_reason = d.finish_reason
                     if d.usage:
                         usage = d.usage
                 ok = True
-                yield f"data: {json.dumps(_chunk_body(cmpl_id, created, model, {}, finish=finish_reason or 'stop', usage=usage), ensure_ascii=False)}\n\n"
+                final_finish = finish_reason or ("tool_calls" if tool_calls_acc else "stop")
+                yield f"data: {json.dumps(_chunk_body(cmpl_id, created, model, {}, finish=final_finish, usage=usage), ensure_ascii=False)}\n\n"
             except Exception as e:  # noqa: BLE001 —— 流已开始，只能以错误帧结束
                 err = {"error": {"message": str(e), "type": "upstream_error", "code": None}}
                 yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n"
@@ -194,10 +208,11 @@ async def chat_completions(request: Request, key: ApiKey = Depends(require_api_k
         return StreamingResponse(event_stream(), media_type="text/event-stream", headers=headers)
 
     # ---------- 非流式 ----------
-    parts: list[str] = []
-    reasoning_parts: list[str] = []
+    parts = []
+    reasoning_parts = []
+    tool_calls_acc = []
     finish_reason = "stop"
-    usage: dict | None = None
+    usage = None
     model = req.model
     try:
         async for d in service.chat_stream(key, req):
@@ -207,6 +222,8 @@ async def chat_completions(request: Request, key: ApiKey = Depends(require_api_k
                 parts.append(d.content)
             if d.reasoning:
                 reasoning_parts.append(d.reasoning)
+            if d.tool_calls:
+                merge_tool_call_fragments(tool_calls_acc, d.tool_calls)
             if d.finish_reason:
                 finish_reason = d.finish_reason
             if d.usage:
@@ -220,6 +237,8 @@ async def chat_completions(request: Request, key: ApiKey = Depends(require_api_k
 
     content = "".join(parts)
     reasoning = "".join(reasoning_parts)
+    if tool_calls_acc and finish_reason == "stop":
+        finish_reason = "tool_calls"
     if cache is not None and cache_key and (content or reasoning):
         cache.set(cache_key, {
             "model": model,
@@ -228,4 +247,4 @@ async def chat_completions(request: Request, key: ApiKey = Depends(require_api_k
             "finish_reason": finish_reason,
             "usage": usage,
         })
-    return JSONResponse(_completion_body(cmpl_id, created, model, content, reasoning, finish_reason, usage))
+    return JSONResponse(_completion_body(cmpl_id, created, model, content, reasoning, finish_reason, usage, tool_calls_acc or None))

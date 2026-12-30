@@ -854,7 +854,7 @@ wheels = [
 
 [[package]]
 name = "revgate-adapters"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "packages/revgate-adapters" }
 dependencies = [
     { name = "httpx" },
@@ -869,7 +869,7 @@ requires-dist = [
 
 [[package]]
 name = "revgate-core"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "packages/revgate-core" }
 dependencies = [
     { name = "aiosqlite" },
@@ -899,7 +899,7 @@ provides-extras = ["postgres"]
 
 [[package]]
 name = "revgate-server"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "apps/revgate-server" }
 dependencies = [
     { name = "fastapi" },
@@ -918,7 +918,7 @@ requires-dist = [
 
 [[package]]
 name = "revgate-workspace"
-version = "0.2.0"
+version = "0.3.0"
 source = { virtual = "." }
 dependencies = [
     { name = "revgate-adapters" },
