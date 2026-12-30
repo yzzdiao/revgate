@@ -21,6 +21,7 @@ from revgate_core import (
 )
 
 from .routes_admin import router as admin_router
+from .deepseek_auth import DeepSeekTokenRefresher, load_secret_key
 from .routes_anthropic import router as anthropic_router
 from .routes_openai import router as openai_router
 from .routes_user import router as user_router
@@ -45,6 +46,10 @@ def create_app(
     db = Database(cfg.database.url)
     service = GatewayService(db, cfg)
     watchdog = Watchdog(db, cfg, service)
+    # DeepSeek userToken 过期（几小时到几天就会掉）时用保存的账密自动续期：请求失败重试 + 看门狗巡检两条路都会触发
+    deepseek_refresher = DeepSeekTokenRefresher(db, load_secret_key(cfg))
+    service.token_refresher = deepseek_refresher.refresh
+    watchdog.token_refresher = deepseek_refresher.refresh
     cache = TTLCache(ttl=cfg.cache.ttl, max_items=cfg.cache.max_items) if cfg.cache.enabled else None
 
     @asynccontextmanager
@@ -64,11 +69,12 @@ def create_app(
                     pass
             await db.dispose()
 
-    app = FastAPI(title="RevGate", version="0.8.2", lifespan=lifespan)
+    app = FastAPI(title="RevGate", version="0.8.3", lifespan=lifespan)
     app.state.config = cfg
     app.state.db = db
     app.state.service = service
     app.state.watchdog = watchdog
+    app.state.deepseek_refresher = deepseek_refresher
     app.state.cache = cache
 
     # 浏览器端直接调 API 的客户端（NextChat / Lobe 等）需要 CORS；来源列表来自 server.cors_origins

@@ -64,12 +64,20 @@ def _iso(dt):
     return dt.isoformat() if dt else None
 
 
+def _mask_channel_config(cfg: dict) -> dict:
+    """渠道配置对外展示时去掉敏感项：登录密码密文只留「是否已保存」。"""
+    cfg = dict(cfg)
+    if "login_password" in cfg:
+        cfg["login_password"] = "***"
+    return cfg
+
+
 def channel_out(c: Channel) -> dict:
     return {
         "id": c.id,
         "name": c.name,
         "type": c.type,
-        "config": json.loads(c.config or "{}"),
+        "config": _mask_channel_config(json.loads(c.config or "{}")),
         "models": json.loads(c.models or "[]"),
         "model_mapping": json.loads(c.model_mapping or "{}"),
         "enabled": c.enabled,

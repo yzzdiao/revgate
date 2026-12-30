@@ -144,6 +144,31 @@ class MockEmuAdapter(Adapter):
         yield Delta(finish_reason="stop", usage={"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10})
 
 
+@register_adapter
+class MockExpireAdapter(Adapter):
+    """仅测试用：模拟「userToken 过期 → 续期后换新 token 才能用」的渠道。"""
+
+    type_name = "mock-expire"
+    description = "userToken 过期模拟（仅测试）"
+    config_template = {"models": ["exp-model"]}
+    chat_calls: int = 0
+
+    def supported_models(self) -> list[str]:
+        return list(self.config.get("models") or ["exp-model"])
+
+    async def test(self) -> tuple[bool, str]:
+        if self.config.get("token") != "fresh":
+            return False, "deepseek-web 渠道账号已在 DeepSeek 侧登出（userToken 失效）"
+        return True, "ok"
+
+    async def chat(self, req: ChatRequest) -> AsyncIterator[Delta]:
+        type(self).chat_calls += 1
+        if self.config.get("token") != "fresh":
+            raise AdapterError("deepseek-web 渠道账号已在 DeepSeek 侧登出（userToken 失效）：请重新扫码登录")
+        yield Delta(content="hello after refresh")
+        yield Delta(finish_reason="stop", usage={"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3})
+
+
 ADMIN_TOKEN = "test-admin-token"
 
 

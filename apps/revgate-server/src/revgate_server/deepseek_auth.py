@@ -1,0 +1,257 @@
+"""DeepSeek 网页账号的登录 / 校验 / 自动续期。
+
+- 账密换 userToken 走 iOS 客户端登录接口（网页登录被 AWS WAF 拦）；
+- 用户用「邮箱 + 密码」绑定时，会把邮箱 + 加密后的密码存进渠道 config（``login_email`` / ``login_password``），
+  这样 userToken 过期（DeepSeek 侧几小时到几天就会登出）时可以自动重新登录换新 token，用户不用手动重扫；
+- 加密密钥来自环境变量 ``REVGATE_SECRET_KEY``，没有就放在数据目录的 ``.secret_key``（首次自动生成，0600）。
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import os
+import random
+import time
+from pathlib import Path
+
+import httpx
+from sqlalchemy import select
+
+from revgate_core import Channel, Database, secretbox
+from revgate_core.models import utcnow
+
+log = logging.getLogger("revgate.deepseek_auth")
+
+_IOS_UAS = [
+    "DeepSeek/2 CFNetwork/1568.100.1 Darwin/24.0.0",
+    "DeepSeek/2.1 CFNetwork/1568.100.1 Darwin/24.0.0",
+    "DeepSeek/2 CFNetwork/1490.0.4 Darwin/23.4.0",
+    "DeepSeek/2.0 CFNetwork/1568.100.1 Darwin/24.1.0",
+]
+_IOS_VERSIONS = ["2.0.4", "2.0.2", "2.1.0", "2.0.1", "1.10.1"]
+
+LOGIN_URL = "https://chat.deepseek.com/api/v0/users/login"
+SESSION_CREATE_URL = "https://chat.deepseek.com/api/v0/chat_session/create"
+
+
+class DeepSeekLoginError(Exception):
+    """登录 DeepSeek 失败；``status`` 给 HTTP 层用（400 账号问题 / 502 上游问题）。"""
+
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+def _ios_headers() -> dict[str, str]:
+    return {
+        "accept": "application/json",
+        "content-type": "application/json",
+        "user-agent": random.choice(_IOS_UAS),
+        "x-client-bundle-id": "com.deepseek.chat",
+        "x-client-locale": "zh_CN",
+        "x-client-platform": "ios",
+        "x-client-timezone-offset": random.choice(["28800", "3600", "0", "7200", "32400"]),
+        "x-client-version": random.choice(_IOS_VERSIONS),
+        "x-rangers-id": str(random.randint(10**18, 10**19 - 1)),
+    }
+
+
+async def deepseek_password_login(email: str, password: str) -> str:
+    """用 DeepSeek 账号邮箱+密码换 userToken（走 iOS 客户端登录接口，绕开网页 WAF）。"""
+    payload = {
+        "email": email,
+        "password": password,
+        "device_id": base64.b64encode(os.urandom(32)).decode(),
+        "os": "ios",
+        "mobile": "",
+        "area_code": "",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            r = await client.post(LOGIN_URL, json=payload, headers=_ios_headers())
+    except Exception as e:  # noqa: BLE001
+        raise DeepSeekLoginError(f"连接 DeepSeek 登录接口失败: {e}", 502) from e
+    if r.status_code == 202 and r.headers.get("x-amzn-waf-action"):
+        raise DeepSeekLoginError("DeepSeek 登录被 AWS WAF 拦截，请改用「粘贴 userToken」方式绑定", 502)
+    try:
+        data = r.json()
+    except Exception as e:  # noqa: BLE001
+        raise DeepSeekLoginError(f"DeepSeek 登录返回非 JSON（HTTP {r.status_code}）", 502) from e
+    block = data.get("data") or {}
+    biz = block.get("biz_data") or {}
+    token = ((biz.get("user") or {}).get("token")) or ""
+    if r.status_code != 200 or data.get("code", 0) != 0 or block.get("biz_code", 0) != 0 or not token:
+        msg = block.get("biz_msg") or data.get("msg") or f"HTTP {r.status_code}"
+        raise DeepSeekLoginError(f"DeepSeek 登录失败: {msg}", 400)
+    return token
+
+
+async def deepseek_validate_token(token: str) -> str | None:
+    """用 create_session 轻量校验 token 是否有效；返回错误文本（None=有效/无法确认）。"""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "x-client-platform": "web",
+        "x-client-version": "2.2.0",
+        "x-client-locale": "zh_CN",
+        "x-client-bundle-id": "com.deepseek.chat",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            r = await client.post(SESSION_CREATE_URL, json={}, headers=headers)
+        data = r.json()
+    except Exception:  # noqa: BLE001 —— 校验接口异常不阻塞绑定
+        return None
+    code = data.get("code", 0)
+    if code == 40003:
+        return "userToken 无效或已失效（INVALID_TOKEN），请重新登录获取"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 凭据加密：密钥来源
+# ---------------------------------------------------------------------------
+
+def _sqlite_path(cfg) -> Path:
+    url = str(getattr(cfg.database, "url", "") or "")
+    if ":///" in url:
+        return Path(url.split(":///", 1)[1])
+    return Path("data/revgate.db")
+
+
+def load_secret_key(cfg) -> bytes:
+    """取加密密钥：优先环境变量 REVGATE_SECRET_KEY，否则数据目录下的 .secret_key（首次生成）。"""
+    env = (os.environ.get("REVGATE_SECRET_KEY") or "").strip()
+    if env:
+        return secretbox.derive_key(env)
+    data_dir = _sqlite_path(cfg).parent
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:  # noqa: BLE001
+        pass
+    key_file = data_dir / ".secret_key"
+    try:
+        raw = key_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        raw = ""
+    if not raw:
+        raw = os.urandom(32).hex()
+        try:
+            key_file.write_text(raw, encoding="utf-8")
+            os.chmod(key_file, 0o600)
+        except OSError as e:  # noqa: BLE001
+            log.warning("写入 .secret_key 失败（重启后已存凭据将无法解密）: %s", e)
+    return secretbox.derive_key(raw)
+
+
+def encrypt_password(password: str, key: bytes) -> str:
+    return secretbox.encrypt_text(password, key)
+
+
+def decrypt_password(blob: str, key: bytes) -> str | None:
+    return secretbox.decrypt_text(blob, key)
+
+
+# ---------------------------------------------------------------------------
+# 自动续期：userToken 过期时用保存的账密重新登录换新 token
+# ---------------------------------------------------------------------------
+
+class DeepSeekTokenRefresher:
+    """给「保存了账密的 deepseek-web 渠道」自动续期 userToken。
+
+    - 按渠道加锁，避免并发请求同时触发多次登录（互相把对方踢掉）；
+    - 同一渠道 60 秒内刚成功续期过就跳过（防请求风暴重复登录）；
+    - 返回 (ok, message)：no_credentials / 登录失败原因 都放进 message 里。
+    """
+
+    def __init__(self, db: Database, key: bytes, *, min_interval: float = 60.0):
+        self.db = db
+        self.key = key
+        self.min_interval = min_interval
+        self._locks: dict[int, asyncio.Lock] = {}
+        self._last_ok: dict[int, float] = {}
+
+    def _lock(self, channel_id: int) -> asyncio.Lock:
+        lk = self._locks.get(channel_id)
+        if lk is None:
+            lk = asyncio.Lock()
+            self._locks[channel_id] = lk
+        return lk
+
+    async def has_credentials(self, channel_id: int) -> bool:
+        async with self.db.session() as s:
+            ch = await s.get(Channel, channel_id)
+            if ch is None:
+                return False
+            try:
+                cfg = json.loads(ch.config or "{}")
+            except ValueError:
+                return False
+        return bool(cfg.get("login_email") and cfg.get("login_password"))
+
+    async def refresh(self, channel_id: int) -> tuple[bool, str]:
+        lock = self._lock(channel_id)
+        async with lock:
+            now = time.monotonic()
+            if channel_id in self._last_ok and now - self._last_ok[channel_id] < self.min_interval:
+                return True, "recently_refreshed"
+            async with self.db.session() as s:
+                ch = await s.get(Channel, channel_id)
+                if ch is None:
+                    return False, "channel not found"
+                try:
+                    cfg = json.loads(ch.config or "{}")
+                except ValueError:
+                    cfg = {}
+            email = str(cfg.get("login_email") or "").strip()
+            enc = str(cfg.get("login_password") or "")
+            if not email or not enc:
+                return False, "no_credentials"
+            password = decrypt_password(enc, self.key)
+            if not password:
+                await self._record_error(channel_id, "保存的 DeepSeek 密码无法解密（加密密钥可能变了），请重新绑定邮箱密码")
+                return False, "decrypt_failed"
+            try:
+                token = await deepseek_password_login(email, password)
+            except DeepSeekLoginError as e:
+                msg = str(e)
+                log.warning("deepseek 自动续期失败 channel=%s: %s", channel_id, msg)
+                await self._record_error(channel_id, f"自动续期失败：{msg}")
+                return False, msg
+            err = await deepseek_validate_token(token)
+            if err:
+                await self._record_error(channel_id, f"自动续期失败：{err}")
+                return False, err
+            async with self.db.session() as s:
+                ch = await s.get(Channel, channel_id)
+                if ch is None:
+                    return False, "channel not found"
+                try:
+                    cur = json.loads(ch.config or "{}")
+                except ValueError:
+                    cur = {}
+                cur["user_token"] = token
+                ch.config = json.dumps(cur, ensure_ascii=False)
+                ch.healthy = True
+                ch.fail_count = 0
+                ch.last_error = None
+                ch.last_test_at = utcnow()
+                await s.commit()
+            self._last_ok[channel_id] = time.monotonic()
+            log.info("deepseek 自动续期成功 channel=%s email=%s", channel_id, email)
+            return True, "refreshed"
+
+    async def _record_error(self, channel_id: int, message: str) -> None:
+        async with self.db.session() as s:
+            ch = await s.get(Channel, channel_id)
+            if ch is None:
+                return
+            ch.last_error = message[:2000]
+            await s.commit()
+
+
+async def refresh_channel_by_id(db: Database, key: bytes, channel_id: int) -> tuple[bool, str]:
+    """一次性续期（测试/脚本用）。"""
+    return await DeepSeekTokenRefresher(db, key, min_interval=0).refresh(channel_id)

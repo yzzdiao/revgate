@@ -36,6 +36,13 @@ from revgate_core import (
 )
 from revgate_core.models import utcnow
 
+from .deepseek_auth import (
+    DeepSeekLoginError,
+    deepseek_password_login,
+    deepseek_validate_token,
+    encrypt_password,
+    load_secret_key,
+)
 from .schemas import KeyCreate, KeyUpdate
 
 router = APIRouter(prefix="/api")
@@ -538,85 +545,6 @@ DEEPSEEK_WEB_DEFAULT_MAPPING = {
     "deepseek-reasoner": "web-deepseek-pro",
 }
 
-_IOS_UAS = [
-    "DeepSeek/2 CFNetwork/1568.100.1 Darwin/24.0.0",
-    "DeepSeek/2.1 CFNetwork/1568.100.1 Darwin/24.0.0",
-    "DeepSeek/2 CFNetwork/1490.0.4 Darwin/23.4.0",
-    "DeepSeek/2.0 CFNetwork/1568.100.1 Darwin/24.1.0",
-]
-_IOS_VERSIONS = ["2.0.4", "2.0.2", "2.1.0", "2.0.1", "1.10.1"]
-
-
-def _ios_headers() -> dict[str, str]:
-    return {
-        "accept": "application/json",
-        "content-type": "application/json",
-        "user-agent": random.choice(_IOS_UAS),
-        "x-client-bundle-id": "com.deepseek.chat",
-        "x-client-locale": "zh_CN",
-        "x-client-platform": "ios",
-        "x-client-timezone-offset": random.choice(["28800", "3600", "0", "7200", "32400"]),
-        "x-client-version": random.choice(_IOS_VERSIONS),
-        "x-rangers-id": str(random.randint(10**18, 10**19 - 1)),
-    }
-
-
-async def deepseek_password_login(email: str, password: str) -> str:
-    """用 DeepSeek 账号邮箱+密码换 userToken（走 iOS 客户端登录接口，绕开网页 WAF）。"""
-    payload = {
-        "email": email,
-        "password": password,
-        "device_id": base64.b64encode(os.urandom(32)).decode(),
-        "os": "ios",
-        "mobile": "",
-        "area_code": "",
-    }
-    try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            r = await client.post(
-                "https://chat.deepseek.com/api/v0/users/login", json=payload, headers=_ios_headers()
-            )
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"连接 DeepSeek 登录接口失败: {e}") from e
-    if r.status_code == 202 and r.headers.get("x-amzn-waf-action"):
-        raise HTTPException(status_code=502, detail="DeepSeek 登录被 AWS WAF 拦截，请改用「粘贴 userToken」方式绑定")
-    try:
-        data = r.json()
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"DeepSeek 登录返回非 JSON（HTTP {r.status_code}）") from e
-    block = data.get("data") or {}
-    biz = block.get("biz_data") or {}
-    token = ((biz.get("user") or {}).get("token")) or ""
-    if r.status_code != 200 or data.get("code", 0) != 0 or block.get("biz_code", 0) != 0 or not token:
-        msg = block.get("biz_msg") or data.get("msg") or f"HTTP {r.status_code}"
-        raise HTTPException(status_code=400, detail=f"DeepSeek 登录失败: {msg}")
-    return token
-
-
-async def deepseek_validate_token(token: str) -> str | None:
-    """用 create_session 轻量校验 token 是否有效；返回错误文本（None=有效/无法确认）。"""
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-        "x-client-platform": "web",
-        "x-client-version": "2.2.0",
-        "x-client-locale": "zh_CN",
-        "x-client-bundle-id": "com.deepseek.chat",
-    }
-    try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            r = await client.post(
-                "https://chat.deepseek.com/api/v0/chat_session/create", json={}, headers=headers
-            )
-        data = r.json()
-    except Exception:  # noqa: BLE001 —— 校验接口异常不阻塞绑定
-        return None
-    code = data.get("code", 0)
-    if code == 40003:
-        return "userToken 无效或已失效（INVALID_TOKEN），请重新登录获取"
-    return None
-
-
 def _public_channel(c: Channel) -> dict:
     try:
         cfg = json.loads(c.config or "{}")
@@ -625,11 +553,13 @@ def _public_channel(c: Channel) -> dict:
     if cfg.get("user_token"):
         t = str(cfg["user_token"])
         cfg["user_token"] = t[:10] + "..." + t[-4:] if len(t) > 16 else "***"
+    auto_refresh = bool(cfg.pop("login_password", None))
     return {
         "id": c.id,
         "name": c.name,
         "type": c.type,
         "config": cfg,
+        "auto_refresh": auto_refresh,
         "models": json.loads(c.models or "[]"),
         "model_mapping": json.loads(c.model_mapping or "{}"),
         "enabled": c.enabled,
@@ -652,11 +582,17 @@ async def list_my_channels(request: Request, user: User = Depends(get_current_us
     return {"items": [_public_channel(c) for c in rows]}
 
 
-async def _upsert_deepseek_channel(request: Request, user: User, token: str) -> Channel:
-    """把已验证的 userToken 写入（新建或更新）归属该用户的 deepseek-web 渠道。"""
+async def _upsert_deepseek_channel(
+    request: Request, user: User, token: str, *, creds: tuple[str, str] | None = None
+) -> Channel:
+    """把已验证的 userToken 写入（新建或更新）归属该用户的 deepseek-web 渠道。
+
+    ``creds=(email, password)`` 时把邮箱 + 加密后的密码一并存进渠道配置，
+    之后 userToken 过期会自动用它们重新登录续期；不传则保留渠道里已有的凭据。
+    """
     cfg_app = request.app.state.config
     pow_wasm = (cfg_app.adapter_defaults("deepseek-web").get("pow_wasm")) or "/app/data/sha3_wasm_bg.wasm"
-    channel_config = {
+    channel_config: dict[str, Any] = {
         "user_token": token,
         "pow_wasm": pow_wasm,
         "base_url": "https://chat.deepseek.com",
@@ -664,6 +600,10 @@ async def _upsert_deepseek_channel(request: Request, user: User, token: str) -> 
         "max_cached_sessions": 8,
         "timeout": 600,
     }
+    if creds is not None:
+        email, password = creds
+        channel_config["login_email"] = email.strip()
+        channel_config["login_password"] = encrypt_password(password, load_secret_key(cfg_app))
     db = request.app.state.db
     async with db.session() as s:
         ch = (
@@ -692,6 +632,15 @@ async def _upsert_deepseek_channel(request: Request, user: User, token: str) -> 
             )
             s.add(ch)
         else:
+            # 这次没带凭据（粘贴 token / 扫码）时，保留渠道里已保存的邮箱密码，别把自动续期弄丢
+            if creds is None:
+                try:
+                    old_cfg = json.loads(ch.config or "{}")
+                except ValueError:
+                    old_cfg = {}
+                for k in ("login_email", "login_password"):
+                    if old_cfg.get(k):
+                        channel_config[k] = old_cfg[k]
             ch.config = json.dumps(channel_config, ensure_ascii=False)
             ch.enabled = True
             ch.healthy = True
@@ -720,12 +669,17 @@ async def bind_deepseek(request: Request, body: dict, user: User = Depends(get_c
     else:
         if not email or not password:
             raise HTTPException(status_code=400, detail="请填写 DeepSeek 账号邮箱和密码，或粘贴 userToken")
-        token = await deepseek_password_login(email, password)
+        try:
+            token = await deepseek_password_login(email, password)
+        except DeepSeekLoginError as e:
+            raise HTTPException(status_code=e.status, detail=str(e)) from e
 
     err = await deepseek_validate_token(token)
     if err:
         raise HTTPException(status_code=400, detail=err)
-    ch = await _upsert_deepseek_channel(request, user, token)
+    # 账密方式绑定：顺手把邮箱+加密密码存下来，userToken 过期时自动续期
+    creds = (email, password) if method == "password" else None
+    ch = await _upsert_deepseek_channel(request, user, token, creds=creds)
     return {"ok": True, "method": method, "channel": _public_channel(ch)}
 
 

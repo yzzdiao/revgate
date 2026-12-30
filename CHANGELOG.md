@@ -1,5 +1,19 @@
 # 变更日志
 
+## v0.8.3
+
+DeepSeek 登录态自动续期：DeepSeek 网页版 userToken 官方有效期只有「几小时到几天」，过期就会被登出（`INVALID_TOKEN` / `Authorization Failed`）；现在网关会用保存的账号密码自动重新登录换新 token，用户不用再手动扫码。
+
+- 新增 `revgate_core.secretbox`（纯标准库对称加密：PBKDF2 + HMAC-SHA256 流加密 + HMAC 校验），用于保存可逆的登录凭据；密钥来自 `REVGATE_SECRET_KEY` 环境变量，没有则在数据目录生成 `.secret_key`（0600）；
+- 新增 `revgate_server.deepseek_auth`：iOS 登录接口换 userToken / token 校验 / `DeepSeekTokenRefresher`（按渠道加锁，60 秒内不重复登录）；
+- 「邮箱 + 密码」绑定 DeepSeek 时自动把 `login_email` + 加密的 `login_password` 存进渠道配置；粘贴 userToken / 扫码绑定不会存凭据，但重新绑定向导里补一次邮箱密码即可开启自动续期（重新粘贴 token 不会丢已存凭据）；
+- 自动续期两条触发路径：
+  - 请求失败（userToken 过期）→ 调续期 → 成功则用同一渠道重试本次请求，客户端无感；
+  - 看门狗巡检发现 token 过期 → 先续期再重测，渠道自动恢复健康；
+- 接口与展示安全：`/api/me/channels`、`/api/me/deepseek/login` 与 `/admin/api/channels` 都不返回密码密文（管理端显示 `***`），并新增 `auto_refresh` 字段标识是否开启自动续期；
+- 控制台「我的 DeepSeek」：推荐「邮箱密码登录 · 可自动续期」，绑定后展示「自动续期：已开启 / 未开启」；
+- 测试 125 个全绿（新增加解密/密钥持久化/续期写库/无凭据/请求重试成功/重试失败/看门狗续期/绑定保存凭据 8 个用例）。
+
 ## v0.8.2
 
 长上下文适配：解决 Agent 客户端（大系统提示 + 大量工具 schema）把 DeepSeek 网页版输入顶爆、报「内容超长 (input_exceeds_limit)」的问题。

@@ -9,7 +9,7 @@ from sqlalchemy import select
 from .config import AppConfig
 from .db import Database
 from .models import Channel, utcnow
-from .service import GatewayService
+from .service import GatewayService, is_token_expired_error
 
 log = logging.getLogger("revgate.watchdog")
 
@@ -19,24 +19,39 @@ class Watchdog:
         self.db = db
         self.config = config
         self.service = service
+        # userToken 过期时自动续期的回调（由 server 注入：channel_id -> (是否成功, 说明)）
+        self.token_refresher = None
+
+    async def _run_test(self, channel: Channel) -> tuple[bool, str]:
+        try:
+            adapter = self.service.build_adapter(channel)
+            return await asyncio.wait_for(adapter.test(), timeout=self.config.watchdog.timeout)
+        except asyncio.TimeoutError:
+            return False, "test timeout"
+        except Exception as e:  # noqa: BLE001
+            return False, f"{e.__class__.__name__}: {e}"
 
     async def check_channel(self, channel_id: int) -> tuple[bool, str]:
-        """对单个渠道执行一次 test() 并回写状态。"""
+        """对单个渠道执行一次 test() 并回写状态；token 过期时先自动续期再重测。"""
         async with self.db.session() as s:
             channel = await s.get(Channel, channel_id)
             if channel is None:
                 return False, "channel not found"
 
-        ok, message = False, ""
-        try:
-            adapter = self.service.build_adapter(channel)
-            ok, message = await asyncio.wait_for(
-                adapter.test(), timeout=self.config.watchdog.timeout
-            )
-        except asyncio.TimeoutError:
-            ok, message = False, "test timeout"
-        except Exception as e:  # noqa: BLE001
-            ok, message = False, f"{e.__class__.__name__}: {e}"
+        ok, message = await self._run_test(channel)
+        # 账号在 DeepSeek 侧被登出：用保存的账密续期一次，成功就重测（失败原因原样保留）
+        if not ok and self.token_refresher is not None and is_token_expired_error(message):
+            try:
+                refreshed, _info = await self.token_refresher(channel_id)
+            except Exception as e:  # noqa: BLE001
+                log.warning("watchdog 自动续期异常 channel=%s: %s", channel_id, e)
+                refreshed = False
+            if refreshed:
+                async with self.db.session() as s:
+                    fresh = await s.get(Channel, channel_id)
+                if fresh is not None:
+                    log.info("watchdog: channel %s userToken 已自动续期，重测", channel_id)
+                    ok, message = await self._run_test(fresh)
 
         fail_limit = max(1, self.config.watchdog.fail_limit)
         async with self.db.session() as s:

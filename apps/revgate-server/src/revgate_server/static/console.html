@@ -280,18 +280,18 @@
       </div>
       <div id="dsBound"></div>
       <div id="dsBindArea">
-        <div class="notice" style="margin-bottom:16px">三种绑定方式任选：推荐 <b>微信扫码登录</b>（服务端无头浏览器打开官方登录页，二维码只用于你手机扫码确认）；也可以用 <b>邮箱 + 密码</b> 或直接粘贴 <span class="mono">userToken</span>。绑定后只创建归属你自己的渠道，其他人看不到。</div>
+        <div class="notice" style="margin-bottom:16px">三种绑定方式任选：<b>推荐「邮箱 + 密码」登录</b>——DeepSeek 网页登录态一般几小时到几天就会失效，用账密绑定时会加密保存邮箱和密码，失效后网关自动重新登录续期，不用手动重扫；<b>微信扫码登录</b>（服务端无头浏览器打开官方登录页，二维码只用于你手机扫码确认）和粘贴 <span class="mono">userToken</span> 也能用，但这两种不会自动续期，过期后需要回来重新绑定（可以在「更换绑定」里补填一次邮箱密码来开启自动续期）。绑定后只创建归属你自己的渠道，其他人看不到。</div>
         <div class="bind-grid">
-          <div class="method recommended" id="dsQrMethod">
-            <h3>方式一 · 微信扫码登录 <span class="chip chip-ok" style="height:20px">推荐</span></h3>
+          <div class="method" id="dsQrMethod">
+            <h3>方式一 · 微信扫码登录</h3>
             <p>点下面按钮生成官方登录二维码，用手机微信扫码并确认。</p>
             <div id="qrBox"><div class="empty"><div class="empty-desc">点击下方按钮获取二维码</div></div></div>
             <div class="hint" id="qrHint" style="margin-top:8px;min-height:18px"></div>
             <button class="btn btn-primary" type="button" id="qrStartBtn" onclick="startQrLogin()">获取登录二维码</button>
           </div>
-          <form class="method" id="dsPwForm">
-            <h3>方式二 · 邮箱密码登录</h3>
-            <p>填写你登录 chat.deepseek.com 用的账号邮箱和密码。</p>
+          <form class="method recommended" id="dsPwForm">
+            <h3>方式二 · 邮箱密码登录 <span class="chip chip-ok" style="height:20px">推荐 · 可自动续期</span></h3>
+            <p>填写你登录 chat.deepseek.com 用的账号邮箱和密码。邮箱和密码会加密保存在本机，DeepSeek 登录过期时自动重新登录续期，无需手动重扫。</p>
             <div class="field"><label for="dsEmail">DeepSeek 账号邮箱</label><input id="dsEmail" type="email" autocomplete="off" placeholder="you@example.com" /></div>
             <div class="field"><label for="dsPass">密码</label><input id="dsPass" type="password" autocomplete="off" placeholder="仅用于本次登录换取令牌" /></div>
             <button class="btn" type="submit" id="dsPwBtn">登录并绑定</button>
@@ -670,6 +670,9 @@ async function loadDeepSeek() {
           <dt>对外模型</dt><dd>${mapChips}</dd>
           <dt>网页能力</dt><dd>${modelChips}</dd>
           <dt>登录令牌</dt><dd class="mono">${esc((ch.config || {}).user_token || "—")}</dd>
+          <dt>自动续期</dt><dd>${ch.auto_refresh
+            ? `<span class="chip chip-ok">已开启</span> <span class="muted">登录过期会按 ${esc((ch.config || {}).login_email || "保存的邮箱")} 自动重新登录</span>`
+            : `<span class="chip chip-warn">未开启</span> <span class="muted">当前是粘贴/扫码的 token，过期后需要手动重绑；点「更换绑定」用邮箱密码登录一次即可开启自动续期</span>`}</dd>
           ${ch.last_error ? `<dt>最近错误</dt><dd class="err-text">${esc(ch.last_error)}</dd>` : ""}
         </dl>
       </div>`;
@@ -739,7 +742,7 @@ async function bindDeepSeek(body, btn) {
   btn.disabled = true; const old = btn.textContent; btn.textContent = "正在登录…";
   try {
     const r = await api("/me/deepseek/login", { method: "POST", body: JSON.stringify(body) });
-    toast(r.method === "password" ? "已通过邮箱密码绑定 DeepSeek" : "已用 userToken 绑定 DeepSeek", 3200);
+    toast(r.method === "password" ? "已通过邮箱密码绑定 DeepSeek，登录过期会自动续期" : "已用 userToken 绑定 DeepSeek（不会自动续期）", 3600);
     $("dsPwForm").reset(); $("dsTokenForm").reset();
     await loadDeepSeek();
   } catch (e) { toast("绑定失败: " + e.message, 5000); }

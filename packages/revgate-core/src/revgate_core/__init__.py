@@ -19,6 +19,7 @@ from .balancer import (
     channel_model_names,
     resolve_upstream_model,
 )
+from . import secretbox
 from .cache import TTLCache, make_cache_key
 from .config import AppConfig, CacheConfig, DatabaseConfig, GatewayConfig, ServerConfig, WatchdogConfig, load_config
 from .db import Database
@@ -71,6 +72,7 @@ __all__ = [
     "UserSession",
     "WatchdogConfig",
     "Watchdog",
+    "secretbox",
     "adapter_info",
     "channel_accepts_model",
     "channel_model_list",

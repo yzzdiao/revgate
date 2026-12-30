@@ -8,7 +8,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator
 from dataclasses import replace
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from sqlalchemy import select, update
 
@@ -89,6 +89,9 @@ class GatewayService:
         # 会话型适配器（如 deepseek-web）需要跨请求保留会话状态，所以不能每个请求都新建实例；
         # 渠道类型或配置变化时自动重建。热重载适配器后调用 reset_adapters() 清空。
         self._adapters: dict[int, tuple[str, str, Adapter]] = {}
+        # 渠道 userToken 过期时的续期回调（由 server 注入：channel_id -> (是否续期成功, 说明)）。
+        # core 不直接依赖 DeepSeek 登录接口，保持可插拔；None 表示不做自动续期。
+        self.token_refresher: Callable[[int], Awaitable[tuple[bool, str]]] | None = None
 
     # ---------------- 鉴权 / 限额 ----------------
     async def authenticate(self, raw_key: str) -> ApiKey:
@@ -270,72 +273,100 @@ class GatewayService:
         last_err: Exception | None = None
 
         for channel in candidates:
-            started = time.perf_counter()
-            self._inflight[channel.id] = self._inflight.get(channel.id, 0) + 1
-            self.balancer.mark_used(channel.id)
-            got_first = False
-            usage: dict[str, Any] | None = None
-            agen = None
-            try:
-                adapter = self.get_adapter(channel)
-                # model_mapping：客户端模型名 → 上游模型名（日志里仍记客户端原始模型名）
-                upstream_model = resolve_upstream_model(channel, req.model)
-                effective_req = req if upstream_model == req.model else replace(req, model=upstream_model)
-                emulate = needs_functions and not adapter.function_call_supported()
-                if emulate:
-                    # 上游没有 tools 协议：把 tools 编译成系统提示，回复里的 <tool_call> 再解析回标准 tool_calls
-                    compact = (adapter.config or {}).get("tool_instructions") != "full"
-                    effective_req = build_emulated_request(effective_req, compact=compact)
-                agen = adapter.chat(effective_req).__aiter__()
-                if emulate:
-                    agen = emulate_tool_calls(agen).__aiter__()
-                while True:
-                    try:
-                        if not got_first and first_timeout > 0:
-                            delta = await asyncio.wait_for(agen.__anext__(), timeout=first_timeout)
-                        else:
-                            delta = await agen.__anext__()
-                    except StopAsyncIteration:
-                        break
-                    except asyncio.TimeoutError as te:
-                        raise AdapterError(f"首 token 超时（{first_timeout}s 内无任何输出）") from te
-                    if delta.usage:
-                        usage = delta.usage
-                    # 对外响应里的 model 回填成客户端请求的模型名（与日志口径一致）
-                    if delta.model == upstream_model and upstream_model != req.model:
-                        delta = replace(delta, model=req.model)
+            # 每个渠道最多尝试两次：第二次只在「userToken 过期且自动续期成功」时发生
+            for attempt in (0, 1):
+                started = time.perf_counter()
+                self._inflight[channel.id] = self._inflight.get(channel.id, 0) + 1
+                self.balancer.mark_used(channel.id)
+                got_first = False
+                usage: dict[str, Any] | None = None
+                agen = None
+                try:
+                    adapter = self.get_adapter(channel)
+                    # model_mapping：客户端模型名 → 上游模型名（日志里仍记客户端原始模型名）
+                    upstream_model = resolve_upstream_model(channel, req.model)
+                    effective_req = req if upstream_model == req.model else replace(req, model=upstream_model)
+                    emulate = needs_functions and not adapter.function_call_supported()
+                    if emulate:
+                        # 上游没有 tools 协议：把 tools 编译成系统提示，回复里的 <tool_call> 再解析回标准 tool_calls
+                        compact = (adapter.config or {}).get("tool_instructions") != "full"
+                        effective_req = build_emulated_request(effective_req, compact=compact)
+                    agen = adapter.chat(effective_req).__aiter__()
+                    if emulate:
+                        agen = emulate_tool_calls(agen).__aiter__()
+                    while True:
+                        try:
+                            if not got_first and first_timeout > 0:
+                                delta = await asyncio.wait_for(agen.__anext__(), timeout=first_timeout)
+                            else:
+                                delta = await agen.__anext__()
+                        except StopAsyncIteration:
+                            break
+                        except asyncio.TimeoutError as te:
+                            raise AdapterError(f"首 token 超时（{first_timeout}s 内无任何输出）") from te
+                        if delta.usage:
+                            usage = delta.usage
+                        # 对外响应里的 model 回填成客户端请求的模型名（与日志口径一致）
+                        if delta.model == upstream_model and upstream_model != req.model:
+                            delta = replace(delta, model=req.model)
+                        if not got_first:
+                            got_first = True
+                            await self._mark_success(channel.id)
+                        yield delta
+                    # 正常结束（即使一个 Delta 都没有也算成功）
                     if not got_first:
-                        got_first = True
                         await self._mark_success(channel.id)
-                    yield delta
-                # 正常结束（即使一个 Delta 都没有也算成功）
-                if not got_first:
-                    await self._mark_success(channel.id)
-                await self._write_log(key, channel, req, "ok", started, None, usage)
-                return
-            except Exception as e:  # noqa: BLE001 —— 任何适配器异常都按渠道失败处理
-                last_err = e
-                msg = str(e) or e.__class__.__name__
-                log.warning("channel %s(%s) failed: %s", channel.name, channel.type, msg)
-                # 请求本身太长属于客户端问题，不能算渠道故障（否则会把健康渠道摘掉）
-                if not is_client_side_error(msg):
-                    await self._mark_failure(channel.id, msg)
-                await self._write_log(key, channel, req, "error", started, msg, usage)
-                if got_first:
-                    # 已经吐过内容，无法无感切渠道，直接抛给上层终止
-                    raise UpstreamError(f"渠道 {channel.name} 流式中途失败: {msg}") from e
-                continue
-            finally:
-                if agen is not None and hasattr(agen, "aclose"):
-                    try:
-                        await agen.aclose()
-                    except Exception:  # noqa: BLE001
-                        pass
-                self._inflight[channel.id] = max(0, self._inflight.get(channel.id, 1) - 1)
+                    await self._write_log(key, channel, req, "ok", started, None, usage)
+                    return
+                except Exception as e:  # noqa: BLE001 —— 任何适配器异常都按渠道失败处理
+                    last_err = e
+                    msg = str(e) or e.__class__.__name__
+                    log.warning("channel %s(%s) failed: %s", channel.name, channel.type, msg)
+                    # userToken 过期（渠道账号被登出）：先用保存的账密自动续期，成功后同渠道重试一次
+                    if (
+                        attempt == 0
+                        and not got_first
+                        and self.token_refresher is not None
+                        and is_token_expired_error(msg)
+                    ):
+                        refreshed, info = False, ""
+                        try:
+                            refreshed, info = await self.token_refresher(channel.id)
+                        except Exception as re_err:  # noqa: BLE001
+                            log.warning("channel %s 自动续期异常: %s", channel.name, re_err)
+                        if refreshed:
+                            fresh = await self._reload_channel(channel.id)
+                            if fresh is not None:
+                                log.info("channel %s userToken 已自动续期，重试本次请求", channel.name)
+                                await self._write_log(
+                                    key, channel, req, "error", started, f"{msg}（已自动续期，重试）", usage
+                                )
+                                channel = fresh
+                                continue  # 进下一轮 attempt（finally 照常收尾）
+                    # 请求本身太长属于客户端问题，不能算渠道故障（否则会把健康渠道摘掉）
+                    if not is_client_side_error(msg):
+                        await self._mark_failure(channel.id, msg)
+                    await self._write_log(key, channel, req, "error", started, msg, usage)
+                    if got_first:
+                        # 已经吐过内容，无法无感切渠道，直接抛给上层终止
+                        raise UpstreamError(f"渠道 {channel.name} 流式中途失败: {msg}") from e
+                    break  # 换下一个候选渠道
+                finally:
+                    if agen is not None and hasattr(agen, "aclose"):
+                        try:
+                            await agen.aclose()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    self._inflight[channel.id] = max(0, self._inflight.get(channel.id, 1) - 1)
 
         raise UpstreamError(f"所有候选渠道均失败: {last_err}") from last_err
 
     # ---------------- 状态回写 ----------------
+    async def _reload_channel(self, channel_id: int) -> Channel | None:
+        """重读渠道（续期改了 config 后需要拿到新 token 重建适配器）。"""
+        async with self.db.session() as s:
+            return await s.get(Channel, channel_id)
+
     async def _mark_success(self, channel_id: int) -> None:
         async with self.db.session() as s:
             await s.execute(
