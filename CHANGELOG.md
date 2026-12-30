@@ -1,5 +1,13 @@
 # 变更日志
 
+## v0.8.4
+
+控制台「我的 DeepSeek」重新登录入口更明确：
+
+- 渠道卡片右上角新增主按钮 **「重新登录 DeepSeek」**（替代原来的「更换绑定」），点击直接展开绑定区并滚动到邮箱密码表单、自动聚焦；「自动续期：未开启」的提示里也指向这个按钮；
+- 当渠道因 DeepSeek 侧登出而异常（`Authorization Failed` / `INVALID_TOKEN` / 登出 / 失效）时，卡片顶部显示黄色警示条：「DeepSeek 登录已失效，点右上角重新登录 DeepSeek，用邮箱 + 密码登录一次即可恢复并开启自动续期」；
+- 测试 125 个全绿。
+
 ## v0.8.3
 
 DeepSeek 登录态自动续期：DeepSeek 网页版 userToken 官方有效期只有「几小时到几天」，过期就会被登出（`INVALID_TOKEN` / `Authorization Failed`）；现在网关会用保存的账号密码自动重新登录换新 token，用户不用再手动扫码。

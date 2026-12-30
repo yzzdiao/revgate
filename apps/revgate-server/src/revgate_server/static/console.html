@@ -280,7 +280,7 @@
       </div>
       <div id="dsBound"></div>
       <div id="dsBindArea">
-        <div class="notice" style="margin-bottom:16px">三种绑定方式任选：<b>推荐「邮箱 + 密码」登录</b>——DeepSeek 网页登录态一般几小时到几天就会失效，用账密绑定时会加密保存邮箱和密码，失效后网关自动重新登录续期，不用手动重扫；<b>微信扫码登录</b>（服务端无头浏览器打开官方登录页，二维码只用于你手机扫码确认）和粘贴 <span class="mono">userToken</span> 也能用，但这两种不会自动续期，过期后需要回来重新绑定（可以在「更换绑定」里补填一次邮箱密码来开启自动续期）。绑定后只创建归属你自己的渠道，其他人看不到。</div>
+        <div class="notice" style="margin-bottom:16px">三种绑定方式任选：<b>推荐「邮箱 + 密码」登录</b>——DeepSeek 网页登录态一般几小时到几天就会失效，用账密绑定时会加密保存邮箱和密码，失效后网关自动重新登录续期，不用手动重扫；<b>微信扫码登录</b>（服务端无头浏览器打开官方登录页，二维码只用于你手机扫码确认）和粘贴 <span class="mono">userToken</span> 也能用，但这两种不会自动续期，过期后需要回来重新绑定（点「重新登录 DeepSeek」补填一次邮箱密码即可开启自动续期）。绑定后只创建归属你自己的渠道，其他人看不到。</div>
         <div class="bind-grid">
           <div class="method" id="dsQrMethod">
             <h3>方式一 · 微信扫码登录</h3>
@@ -654,6 +654,10 @@ async function loadDeepSeek() {
       : `<span class="chip chip-bad">异常 ${ch.fail_count ? "×" + ch.fail_count : ""}</span>`;
     const mapChips = Object.entries(ch.model_mapping || {}).map(([k, v]) => `<span class="tag-model">${esc(k)} → ${esc(v)}</span>`).join("") || '<span class="muted">无</span>';
     const modelChips = (ch.models || []).map((m) => `<span class="tag-model">${esc(m)}</span>`).join("") || '<span class="muted">适配器默认</span>';
+    const authDead = !ch.healthy && /登出|失效|INVALID_TOKEN|Authorization Failed|重新扫码/i.test(ch.last_error || "");
+    const warnBar = authDead
+      ? `<div class="notice warn" style="margin-bottom:14px">DeepSeek 登录已失效（账号在 DeepSeek 侧被登出）。点右上角 <b>「重新登录 DeepSeek」</b>，用 <b>邮箱 + 密码</b> 登录一次：成功后立即恢复，并自动开启过期续期。</div>`
+      : "";
     $("dsBound").innerHTML = `
       <div class="card">
         <div class="status-panel">
@@ -663,22 +667,30 @@ async function loadDeepSeek() {
           </div>
           <div class="actions">
             <button class="btn btn-sm" id="dsTestBtn" onclick="testMyChannel(${ch.id})">测试连接</button>
-            <button class="btn btn-sm" onclick="showRebind()">更换绑定</button>
+            <button class="btn btn-sm btn-primary" id="dsReloginBtn" onclick="showRebind()">重新登录 DeepSeek</button>
           </div>
         </div>
+        ${warnBar}
         <dl class="kv">
           <dt>对外模型</dt><dd>${mapChips}</dd>
           <dt>网页能力</dt><dd>${modelChips}</dd>
           <dt>登录令牌</dt><dd class="mono">${esc((ch.config || {}).user_token || "—")}</dd>
           <dt>自动续期</dt><dd>${ch.auto_refresh
             ? `<span class="chip chip-ok">已开启</span> <span class="muted">登录过期会按 ${esc((ch.config || {}).login_email || "保存的邮箱")} 自动重新登录</span>`
-            : `<span class="chip chip-warn">未开启</span> <span class="muted">当前是粘贴/扫码的 token，过期后需要手动重绑；点「更换绑定」用邮箱密码登录一次即可开启自动续期</span>`}</dd>
+            : `<span class="chip chip-warn">未开启</span> <span class="muted">当前是粘贴/扫码的 token，过期后需要手动重绑；点右上角「重新登录 DeepSeek」用邮箱密码登录一次即可开启自动续期</span>`}</dd>
           ${ch.last_error ? `<dt>最近错误</dt><dd class="err-text">${esc(ch.last_error)}</dd>` : ""}
         </dl>
       </div>`;
   } catch (e) { $("dsBound").innerHTML = `<div class="card"><div class="empty"><div class="empty-title">加载失败</div><div class="empty-desc">${esc(e.message)}</div><button class="btn" onclick="loadDeepSeek()">重试</button></div></div>`; }
 }
-function showRebind() { $("dsBound").innerHTML = ""; $("dsBindArea").classList.remove("hidden"); }
+function showRebind() {
+  $("dsBound").innerHTML = "";
+  $("dsBindArea").classList.remove("hidden");
+  const el = $("dsBindArea");
+  if (el && el.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "start" });
+  const em = $("dsEmail");
+  if (em) setTimeout(() => em.focus(), 150);
+}
 let QR = { timer: null, sid: null, busy: false };
 function stopQrPolling() {
   if (QR.timer) { clearInterval(QR.timer); QR.timer = null; }
