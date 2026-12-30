@@ -656,7 +656,7 @@ async function loadDeepSeek() {
     const modelChips = (ch.models || []).map((m) => `<span class="tag-model">${esc(m)}</span>`).join("") || '<span class="muted">适配器默认</span>';
     const authDead = !ch.healthy && /登出|失效|INVALID_TOKEN|Authorization Failed|重新扫码/i.test(ch.last_error || "");
     const warnBar = authDead
-      ? `<div class="notice warn" style="margin-bottom:14px">DeepSeek 登录已失效（账号在 DeepSeek 侧被登出）。点右上角 <b>「重新登录 DeepSeek」</b>，用 <b>邮箱 + 密码</b> 登录一次：成功后立即恢复，并自动开启过期续期。</div>`
+      ? `<div class="notice warn" style="margin-bottom:14px;align-items:center;justify-content:space-between;gap:12px"><span>DeepSeek 登录已失效（账号在 DeepSeek 侧被登出）。点右边 <b>「立即重新登录」</b>，用 <b>邮箱 + 密码</b> 登录一次：成功后立即恢复，并自动开启过期续期。</span><button class="btn btn-sm btn-primary" onclick="showRebind()">立即重新登录</button></div>`
       : "";
     $("dsBound").innerHTML = `
       <div class="card">
