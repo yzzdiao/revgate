@@ -700,6 +700,22 @@ async def _pwd_gc() -> None:
             await _pwd_close(sess)
 
 
+def _captcha_payload(cap: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not cap:
+        return None
+    return {"prompt": str(cap.get("prompt") or ""), "image": str(cap.get("image") or "")}
+
+
+def _require_pwd_session(sid: str, user_id: int) -> dict[str, Any]:
+    sess = _PWD_SESSIONS.get(sid)
+    if sess is None or sess.get("user_id") != user_id:
+        raise HTTPException(status_code=404, detail="登录会话不存在或已过期，请重新用账号密码登录")
+    if time.monotonic() - float(sess.get("created") or 0) > PWD_TTL:
+        _PWD_SESSIONS.pop(sid, None)
+        raise HTTPException(status_code=404, detail="登录会话已过期（超过 10 分钟），请重新用账号密码登录")
+    return sess
+
+
 async def _finish_pwd_bind(request: Request, user: User, sess: dict[str, Any], token: str) -> dict:
     """短信验证通过后：保存浏览器会话存档 + 绑定渠道（同时保存账号与加密密码）。"""
     cfg_app = request.app.state.config
@@ -761,6 +777,12 @@ async def bind_deepseek(request: Request, body: dict, user: User = Depends(get_c
     if res.get("status") == "mfa":
         sent = await dsb.send_mfa_code(engine)
         hint = _mask_account(account)
+        if sent.get("need_captcha"):
+            return {
+                "ok": False, "need_mfa": True, "session_id": sid, "account_hint": hint,
+                "captcha": _captcha_payload(sent.get("captcha")),
+                "message": "DeepSeek 要求先完成图形验证：请点击图片里的目标图形，验证通过后才会发送短信",
+            }
         msg = f"已发送短信验证码到 {hint}" if sent.get("ok") else (sent.get("message") or "请点「重新发送」获取验证码")
         return {"ok": False, "need_mfa": True, "session_id": sid, "account_hint": hint, "message": msg}
 
@@ -791,15 +813,38 @@ async def bind_deepseek_mfa(request: Request, body: dict, user: User = Depends(g
 
 @router.post("/me/deepseek/login/mfa/resend")
 async def bind_deepseek_mfa_resend(request: Request, body: dict, user: User = Depends(get_current_user)) -> dict:
-    """重新发送短信验证码。"""
+    """重新发送短信验证码（可能又弹出图形验证码）。"""
     sid = str(body.get("session_id") or "")
-    sess = _PWD_SESSIONS.get(sid)
-    if sess is None or sess.get("user_id") != user.id:
-        raise HTTPException(status_code=404, detail="登录会话不存在或已过期，请重新用账号密码登录")
+    sess = _require_pwd_session(sid, user.id)
     sent = await dsb.send_mfa_code(sess["engine"])
+    if sent.get("need_captcha"):
+        return {"ok": False, "need_captcha": True, "captcha": _captcha_payload(sent.get("captcha")),
+                "message": "需要先点击图形验证码"}
     if not sent.get("ok"):
         raise HTTPException(status_code=400, detail=sent.get("message") or "发送验证码失败")
     return {"ok": True, "message": sent.get("message") or "验证码已发送"}
+
+
+@router.post("/me/deepseek/login/mfa/captcha")
+async def bind_deepseek_mfa_captcha(request: Request, body: dict, user: User = Depends(get_current_user)) -> dict:
+    """点图形验证码（x/y 为相对验证码图片宽高的 0~1 坐标）。返回 ok 或下一张验证码。"""
+    sid = str(body.get("session_id") or "")
+    sess = _require_pwd_session(sid, user.id)
+    try:
+        x = float(body.get("x"))
+        y = float(body.get("y"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="验证码坐标无效") from None
+    if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+        raise HTTPException(status_code=400, detail="验证码坐标超出范围")
+    r = await dsb.click_captcha_point(sess["engine"], x, y)
+    status = r.get("status")
+    if status == "captcha":
+        return {"ok": False, "need_captcha": True, "captcha": _captcha_payload(r.get("captcha")),
+                "message": "没点中或还有下一道，请按提示再点一次"}
+    if status in ("ok", "gone"):
+        return {"ok": True, "message": "图形验证通过，短信验证码已发送，请查收"}
+    raise HTTPException(status_code=400, detail=r.get("message") or "图形验证失败")
 
 
 # ---------------------------------------------------------------------------

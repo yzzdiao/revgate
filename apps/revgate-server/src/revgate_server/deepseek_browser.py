@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -186,13 +187,93 @@ async def submit_password(engine: dict[str, Any], account: str, password: str) -
     return {"status": "error", "message": _login_error_text(block)}
 
 
-async def send_mfa_code(engine: dict[str, Any]) -> dict[str, Any]:
-    """点「发送验证码」让 DeepSeek 发短信。"""
-    page = engine["page"]
-    clicked = await _click_button(page, "发送验证码")
-    if not clicked:
-        return {"ok": False, "message": "没找到「发送验证码」按钮"}
-    await page.wait_for_timeout(1500)
+_CAPTCHA_PROMPT_HINTS = ("点击图中", "请依次", "依次点击", "点击图", "点击下方")
+
+
+async def read_captcha(engine: dict[str, Any]) -> dict[str, Any] | None:
+    """页面若弹出了图形验证码（「点击图中最小的红色球体」这类），截图并返回 {prompt, bbox, image(dataURL)}。"""
+    page = engine.get("page")
+    if page is None:
+        return None
+    try:
+        info = await page.evaluate(
+            """() => {
+              const vis = [];
+              for (const e of document.querySelectorAll('img')) {
+                const r = e.getBoundingClientRect();
+                if (r.width >= 100 && r.height >= 50 && r.x >= 0 && r.y >= 0) {
+                  vis.push({x: r.x, y: r.y, w: r.width, h: r.height});
+                }
+              }
+              if (!vis.length) return null;
+              vis.sort((a, b) => b.w * b.h - a.w * a.h);
+              const body = document.body.innerText || '';
+              let prompt = '';
+              for (const line of body.split('\n')) {
+                const t = line.trim();
+                if (t && (t.includes('点击图中') || t.includes('请依次') || t.includes('依次点击') || t.includes('点击图'))) {
+                  prompt = t; break;
+                }
+              }
+              return prompt ? {bbox: vis[0], prompt} : null;
+            }"""
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    if not info:
+        return None
+    b = info.get("bbox") or {}
+    try:
+        png = await page.screenshot(
+            clip={"x": b["x"], "y": b["y"], "width": b["w"], "height": b["h"]}
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    return {
+        "prompt": str(info.get("prompt") or ""),
+        "bbox": b,
+        "image": "data:image/png;base64," + base64.b64encode(png).decode("ascii"),
+    }
+
+
+async def click_captcha_point(engine: dict[str, Any], nx: float, ny: float) -> dict[str, Any]:
+    """在图形验证码上按相对坐标（0~1，相对图片宽高）点一下。
+
+    返回 {"status": "ok"}（验证通过，短信已发）/ {"status": "captcha", "captcha": ...}（还有下一张或点错了，需再点）
+    / {"status": "gone"}（验证码已经不在页面上）/ {"status": "error", "message": ...}
+    """
+    page = engine.get("page")
+    if page is None:
+        return {"status": "error", "message": "浏览器页面不存在"}
+    try:
+        info = await page.evaluate(
+            """() => {
+              const vis = [];
+              for (const e of document.querySelectorAll('img')) {
+                const r = e.getBoundingClientRect();
+                if (r.width >= 100 && r.height >= 50 && r.x >= 0 && r.y >= 0) {
+                  vis.push({x: r.x, y: r.y, w: r.width, h: r.height});
+                }
+              }
+              if (!vis.length) return null;
+              vis.sort((a, b) => b.w * b.h - a.w * a.h);
+              return vis[0];
+            }"""
+        )
+    except Exception:  # noqa: BLE001
+        info = None
+    if not info:
+        return {"status": "gone"}
+    try:
+        x = float(info["x"]) + min(max(float(nx), 0.0), 1.0) * float(info["w"])
+        y = float(info["y"]) + min(max(float(ny), 0.0), 1.0) * float(info["h"])
+        await page.mouse.click(x, y)
+        await page.wait_for_timeout(1800)
+    except Exception as e:  # noqa: BLE001
+        return {"status": "error", "message": f"点击验证码失败: {e}"}
+    cap = await read_captcha(engine)
+    if cap:
+        return {"status": "captcha", "captcha": cap}
     text = ""
     try:
         text = await page.inner_text("body")
@@ -200,8 +281,36 @@ async def send_mfa_code(engine: dict[str, Any]) -> dict[str, Any]:
         pass
     for kw in ("频繁", "稍后再试", "失败", "错误"):
         if kw in text:
+            return {"status": "error", "message": f"图形验证通过，但短信可能没发出（页面提示含「{kw}」）"}
+    return {"status": "ok"}
+
+
+async def send_mfa_code(engine: dict[str, Any]) -> dict[str, Any]:
+    """点「发送验证码」让 DeepSeek 发短信；若弹出图形验证码，返回 need_captcha 让前端来点。"""
+    page = engine["page"]
+    clicked = await _click_button(page, "发送验证码")
+    if not clicked:
+        return {"ok": False, "message": "没找到「发送验证码」按钮"}
+    # 点完之后图形验证码/成功提示都可能晚一两秒才渲染：轮询最多 8 秒再下结论
+    cap = None
+    text = ""
+    for _ in range(10):
+        await page.wait_for_timeout(800)
+        cap = await read_captcha(engine)
+        if cap:
+            break
+        try:
+            text = await page.inner_text("body")
+        except Exception:  # noqa: BLE001
+            text = ""
+        if "秒后重发" in text or "已发送至" in text or "已发送到" in text:
+            return {"ok": True, "message": "验证码已发送"}
+    if cap:
+        return {"ok": False, "need_captcha": True, "captcha": cap, "message": "需要先完成图形验证"}
+    for kw in ("频繁", "稍后再试", "失败", "错误"):
+        if kw in text:
             return {"ok": False, "message": f"发送验证码可能失败（页面提示含「{kw}」）"}
-    return {"ok": True, "message": "验证码已发送"}
+    return {"ok": True, "message": "验证码已发送（若手机没收到，请点「重新发送」）"}
 
 
 async def verify_mfa_code(engine: dict[str, Any], code: str) -> dict[str, Any]:

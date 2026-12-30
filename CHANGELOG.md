@@ -1,5 +1,14 @@
 # 变更日志
 
+## v0.8.7
+
+DeepSeek 短信验证码前会弹**图形验证码**（如「点击图中最小的红色球体」），v0.8.6 点完「发送验证码」就以为发出去了，实际被验证码挡住 → 用户收不到短信：
+
+- `deepseek_browser` 新增 `read_captcha(engine)`（识别页面上「点击图中/依次点击」提示 + 截取验证码 img 为 dataURL）与 `click_captcha_point(engine, nx, ny)`（按相对坐标点击并复查是否还有下一张/已通过）；
+- `send_mfa_code` 点完「发送验证码」后若出现图形验证码，返回 `{need_captcha: true, captcha: {prompt, image}}`，不再误报「已发送」；
+- 新接口 `POST /api/me/deepseek/login/mfa/captcha`（`{session_id, x, y}`，x/y 为相对图片宽高的 0~1 坐标）→ 返回 `{ok}` 或下一张 `captcha`；`/me/deepseek/login` 与 `/me/deepseek/login/mfa/resend` 的 `need_mfa` 响应带 `captcha`；
+- 控制台「方式二」验证码区新增图形验证码图片：点一下图中目标 → 通过后提示短信已发送，再填 6 位短信验证码提交；
+- 测试 132 个全绿（新增图形验证码流程 + `send_mfa_code` 识别验证码 2 个用例）。
 ## v0.8.6
 
 DeepSeek 密码登录改走**真实浏览器会话**（修复 `RISK_DEVICE_DETECTED` / 短信二次验证绑定不了）：

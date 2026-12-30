@@ -295,6 +295,10 @@
             <div class="field"><label for="dsAccount">DeepSeek 账号（手机号或邮箱）</label><input id="dsAccount" type="text" autocomplete="off" placeholder="手机号 138… 或 you@example.com" /></div>
             <div class="field"><label for="dsPass">密码</label><input id="dsPass" type="password" autocomplete="off" placeholder="DeepSeek 登录密码" /></div>
             <div class="field hidden" id="dsMfaBox">
+              <div id="dsCaptchaBox" class="hidden" style="margin-bottom:10px">
+                <div class="hint" id="dsCaptchaPrompt" style="margin-bottom:6px"></div>
+                <img id="dsCaptchaImg" alt="DeepSeek 图形验证码" style="display:block;width:100%;max-width:320px;border-radius:8px;cursor:pointer;border:1px solid var(--line)" onclick="clickCaptcha(event)" />
+              </div>
               <label for="dsMfaCode">短信验证码（DeepSeek 发到你手机的 6 位数字）</label>
               <div style="display:flex;gap:8px;align-items:center">
                 <input id="dsMfaCode" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="请输入验证码" style="flex:1" />
@@ -762,20 +766,42 @@ async function pollQr() {
   } finally { QR.busy = false; }
 }
 let MFA = { sid: null };
+function showCaptcha(cap) {
+  const box = $("dsCaptchaBox");
+  if (!box) return;
+  if (!cap || !cap.image) { box.classList.add("hidden"); return; }
+  $("dsCaptchaImg").src = cap.image;
+  $("dsCaptchaPrompt").textContent = "图形验证：" + (cap.prompt || "请按提示点击图中图形") + "（用鼠标点一下图片里的目标）";
+  box.classList.remove("hidden");
+}
+async function clickCaptcha(ev) {
+  if (!MFA.sid) return;
+  const img = $("dsCaptchaImg");
+  const r = img.getBoundingClientRect();
+  const x = (ev.clientX - r.left) / r.width, y = (ev.clientY - r.top) / r.height;
+  if (x < 0 || x > 1 || y < 0 || y > 1) return;
+  try {
+    const r2 = await api("/me/deepseek/login/mfa/captcha", { method: "POST", body: JSON.stringify({ session_id: MFA.sid, x, y }) });
+    if (r2.need_captcha) { showCaptcha(r2.captcha); toast(r2.message || "没点中，请再点一次", 3000); }
+    else { showCaptcha(null); $("dsMfaHint").textContent = r2.message || "图形验证通过，短信验证码已发送，请查收"; toast(r2.message || "验证码已发送", 3000); }
+  } catch (e) { toast("图形验证失败: " + e.message, 4000); }
+}
 function resetMfa() {
   MFA.sid = null;
   const box = $("dsMfaBox"); if (box) box.classList.add("hidden");
+  showCaptcha(null);
   const code = $("dsMfaCode"); if (code) code.value = "";
   const hint = $("dsMfaHint"); if (hint) hint.textContent = "";
   const pw = $("dsPwBtn"); if (pw) { pw.classList.remove("hidden"); pw.textContent = "登录并绑定"; }
   const mb = $("dsMfaBtn"); if (mb) mb.disabled = false;
 }
-function showMfa(sid, hint) {
+function showMfa(sid, hint, captcha) {
   MFA.sid = sid;
   $("dsMfaBox").classList.remove("hidden");
   $("dsMfaHint").textContent = hint || "";
+  showCaptcha(captcha || null);
   $("dsPwBtn").classList.add("hidden");
-  const c = $("dsMfaCode"); if (c) { c.value = ""; setTimeout(() => c.focus(), 60); }
+  const c = $("dsMfaCode"); if (c && !(captcha && captcha.image)) { c.value = ""; setTimeout(() => c.focus(), 60); }
 }
 async function finishBind(r) {
   toast(r.method === "password" ? "已通过账号密码绑定 DeepSeek，登录过期会自动续期" : "已用 userToken 绑定 DeepSeek（不会自动续期）", 3600);
@@ -788,8 +814,9 @@ async function bindDeepSeek(body, btn) {
   try {
     const r = await api("/me/deepseek/login", { method: "POST", body: JSON.stringify(body) });
     if (r.need_mfa) {
-      showMfa(r.session_id, (r.message || "已发送短信验证码") + "，请查看手机短信填入下方验证码");
-      toast(r.message || "DeepSeek 要求短信验证，已发送验证码", 3600);
+      const msg = r.message || "已发送短信验证码";
+      showMfa(r.session_id, msg, r.captcha || null);
+      toast(msg, 3600);
       return;
     }
     await finishBind(r);
@@ -809,6 +836,7 @@ async function resendMfa() {
   const btn = $("dsMfaResend"); btn.disabled = true;
   try {
     const r = await api("/me/deepseek/login/mfa/resend", { method: "POST", body: JSON.stringify({ session_id: MFA.sid }) });
+    if (r.need_captcha) { showCaptcha(r.captcha); toast(r.message || "请先点击图形验证码", 3000); return; }
     toast(r.message || "验证码已重新发送", 3000);
   } catch (e) { toast("发送失败: " + e.message, 4000); }
   finally { btn.disabled = false; }

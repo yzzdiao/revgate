@@ -291,9 +291,10 @@ class DeepSeekTokenRefresher:
                     log.info("deepseek 自动续期成功（浏览器会话） channel=%s", channel_id)
                     return True, "refreshed"
 
-            # 2) 用保存的账密在浏览器里重新登录（有时会要短信验证 → 需要用户回来点一次）
+            # 2) 用保存的账密在「干净」浏览器上下文里重新登录（不能带存档：已登录状态打开 /sign_in 会直接跳首页，找不到密码登录表单；
+            #    有时会要短信验证 → 需要用户回来点一次）
             try:
-                res = await deepseek_browser.login_with_password(state, account, password)
+                res = await deepseek_browser.login_with_password(None, account, password)
             except Exception as e:  # noqa: BLE001
                 res = {"status": "error", "message": f"浏览器登录异常: {e}"}
             if res.get("status") == "ok" and res.get("token"):
@@ -312,9 +313,11 @@ class DeepSeekTokenRefresher:
                 token = await deepseek_password_login(account, password)
             except DeepSeekLoginError as e:
                 msg = str(e)
-                log.warning("deepseek 自动续期失败 channel=%s: %s", channel_id, msg)
-                await self._record_error(channel_id, f"自动续期失败：{msg}")
-                return False, msg
+                bmsg = str(res.get("message") or "")
+                detail = f"{msg}（浏览器登录：{bmsg}）" if bmsg else msg
+                log.warning("deepseek 自动续期失败 channel=%s: %s", channel_id, detail)
+                await self._record_error(channel_id, f"自动续期失败：{detail}")
+                return False, detail
             if not token:
                 return False, "empty_token"
             await self._save_token(channel_id, token)
