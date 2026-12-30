@@ -103,3 +103,73 @@ async def test_deepseek_web_handles_update_session_events_end_to_end():
     assert deltas[-1].finish_reason == "stop"
     assert deltas[-1].usage == {"prompt_tokens": 0, "completion_tokens": 69, "total_tokens": 69}
     assert record["body"]["thinking_enabled"] is True
+
+# ---- v0.5.1 加固：HTTP 200 假成功 / 业务错误包 / 空流 不再被当成正常回复 ----
+
+def _transport_stream(body: bytes, ctype: str = "text/event-stream", completion_json: dict | None = None) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/v0/chat_session/create":
+            return httpx.Response(200, json={"code": 0, "data": {"biz_data": {"chat_session": {"id": "sess-x"}}}})
+        if path == "/api/v0/chat/create_pow_challenge":
+            return httpx.Response(200, json={"code": 0, "data": {"biz_data": {"challenge": {
+                "algorithm": "DeepSeekHashV1", "challenge": "ab" * 32, "salt": "s", "signature": "g",
+                "difficulty": 144000, "expire_at": 1700000000000, "target_path": "/api/v0/chat/completion",
+            }}}})
+        if path == "/api/v0/chat/completion":
+            if completion_json is not None:
+                return httpx.Response(200, headers={"content-type": ctype}, json=completion_json)
+            return httpx.Response(200, headers={"content-type": ctype}, content=body)
+        return httpx.Response(404, json={"code": 404})
+    return httpx.MockTransport(handler)
+
+
+def _web_adapter(transport: httpx.MockTransport) -> DeepSeekWebAdapter:
+    return DeepSeekWebAdapter({
+        "user_token": "tok", "pow_wasm": "/nonexistent.wasm",
+        "_pow_solver": lambda ch: 86022, "_transport": transport,
+    })
+
+
+def _make_req() -> ChatRequest:
+    return ChatRequest(model="web-deepseek-think", messages=[{"role": "user", "content": "hi"}])
+
+
+async def test_sse_error_object_raises_adapter_error():
+    import pytest
+    from revgate_adapters.deepseek_web import AdapterError
+    body = ("event: ready\ndata: " + json.dumps({"request_message_id": 1}) + "\n\n"
+            + "event: update_session\ndata: " + json.dumps({"v": {"type": "error", "content": "版本过低", "finish_reason": "version"}}, ensure_ascii=False) + "\n\n"
+            + 'event: close\ndata: {"click_behavior":"none"}\n\n').encode()
+    with pytest.raises(AdapterError) as ei:
+        [d async for d in _web_adapter(_transport_stream(body)).chat(_make_req())]
+    assert "版本过低" in str(ei.value)
+
+
+async def test_sse_empty_stream_raises_adapter_error():
+    import pytest
+    from revgate_adapters.deepseek_web import AdapterError
+    body = ('event: ready\ndata: {"request_message_id":1}\n\n'
+            'event: close\ndata: {"click_behavior":"none"}\n\n').encode()
+    with pytest.raises(AdapterError) as ei:
+        [d async for d in _web_adapter(_transport_stream(body)).chat(_make_req())]
+    assert "空响应" in str(ei.value)
+
+
+async def test_json_200_invalid_token_raises_adapter_error():
+    import pytest
+    from revgate_adapters.deepseek_web import AdapterError
+    t = _transport_stream(b"", ctype="application/json",
+                          completion_json={"code": 40003, "msg": "INVALID_TOKEN", "toast": "登录信息已失效，请重新登录"})
+    with pytest.raises(AdapterError) as ei:
+        [d async for d in _web_adapter(t).chat(_make_req())]
+    assert "40003" in str(ei.value) and "INVALID_TOKEN" in str(ei.value)
+
+
+def test_extract_sse_error_shapes():
+    from revgate_adapters.deepseek_web import extract_sse_error
+    assert extract_sse_error({"type": "error", "content": "x", "finish_reason": "f"})
+    assert extract_sse_error({"v": {"type": "error", "content": "x", "finish_reason": "f"}})
+    assert extract_sse_error({"code": 40003, "msg": "INVALID_TOKEN"})
+    assert extract_sse_error({"p": "response/status", "o": "SET", "v": "FINISHED"}) is None
+    assert extract_sse_error({"code": 0}) is None

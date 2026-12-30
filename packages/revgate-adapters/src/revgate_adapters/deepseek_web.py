@@ -235,6 +235,28 @@ def _consume_fragments(frags: list[Any], st: _StreamState) -> list[Delta]:
     return out
 
 
+def extract_sse_error(data: dict[str, Any]) -> str | None:
+    """从一条 SSE data JSON 里识别上游错误（HTTP 200 但业务失败的几种已知形态）。
+
+    - ``{"type": "error", "content": "...", "finish_reason": "..."}``
+    - ``{"v": {"type": "error", "content": "...", "finish_reason": "..."}}``（toast 错误）
+    - ``{"code": 40003, "msg": "INVALID_TOKEN"}``（非 SSE 的 JSON 错误包）
+    """
+    if data.get("type") == "error":
+        msg = data.get("content") or data.get("message") or "error"
+        fr = data.get("finish_reason")
+        return f"deepseek-web 上游错误: {msg}" + (f" ({fr})" if fr else "")
+    code = data.get("code")
+    if isinstance(code, int) and code >= 40000:
+        return f"deepseek-web 上游错误: code={code} msg={data.get('msg') or data.get('message') or ''}"
+    v = data.get("v")
+    if isinstance(v, dict) and v.get("type") == "error":
+        msg = v.get("content") or v.get("message") or "error"
+        fr = v.get("finish_reason")
+        return f"deepseek-web 上游错误: {msg}" + (f" ({fr})" if fr else "")
+    return None
+
+
 def process_update(data: dict[str, Any], st: _StreamState) -> list[Delta]:
     """把一条 upstream ``update_session`` / ``update`` 事件转成 0..n 个 Delta（同时更新状态机）。
 
@@ -517,6 +539,20 @@ class DeepSeekWebAdapter(Adapter):
                             raise AdapterError("deepseek-web: HTTP 401 userToken 无效或已过期")
                         raise AdapterError(f"deepseek-web completion: HTTP {resp.status_code} {raw[:300]}")
 
+                    # 应用层错误有时以 HTTP 200 + application/json 返回（如 {"code":40003,"msg":"INVALID_TOKEN"}）
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    if "text/event-stream" not in ctype:
+                        raw = (await resp.aread()).decode("utf-8", "replace")
+                        try:
+                            body = json.loads(raw)
+                        except ValueError:
+                            body = None
+                        if isinstance(body, dict):
+                            err = extract_sse_error(body)
+                            if err:
+                                raise AdapterError(err)
+                        raise AdapterError(f"deepseek-web completion: 非 SSE 响应（content-type={ctype or '?'}）: {raw[:200]}")
+
                     event_name: str | None = None
                     data_lines: list[str] = []
                     async for line in resp.aiter_lines():
@@ -539,6 +575,12 @@ class DeepSeekWebAdapter(Adapter):
                     if data_lines:  # 流结束时最后一块没带空行
                         for d in self._handle_event("\n".join(data_lines), event_name, st):
                             yield d
+                    # 空流保护：上游可能是"假成功"（token 失效/被风控/版本过低 toast），不能当正常回复返回空内容
+                    if not st.content_parts and not st.reasoning_parts:
+                        raise AdapterError(
+                            "deepseek-web 上游返回空响应（无任何正文/思考增量）：user_token 可能已失效或被风控；"
+                            "请重新登录 chat.deepseek.com 更新渠道 user_token 后再试"
+                        )
             except Exception:
                 # 续用的远端会话可能已被网页端清理/过期：丢掉记录，下次请求自动新建
                 if plan.reuse:
@@ -568,6 +610,9 @@ class DeepSeekWebAdapter(Adapter):
             return []
         if not isinstance(data, dict):
             return []
+        err = extract_sse_error(data)
+        if err:
+            raise AdapterError(err)
         if event_name == "ready":
             if data.get("response_message_id") is not None:
                 st.response_message_id = data["response_message_id"]

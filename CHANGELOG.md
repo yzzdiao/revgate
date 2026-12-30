@@ -12,10 +12,14 @@
   - 补充跟踪 `response/status` / `quasi_status` 到 `_StreamState.status`。
 - `deepseek-web` 的 `config_template.pow_wasm` 默认提示从宿主机路径改为「Docker 部署填 `/app/data/sha3_wasm_bg.wasm`；裸机填宿主机绝对路径」，避免新建渠道时照抄宿主机路径导致「找不到 PoW wasm 文件」。
 - 文档 `docs/deepseek-web.md` 补记 `update_session` 事件名与 fragments 整表快照说明。
+- **上游错误不再被当成"成功但空回复"**（token 失效时线上日志出现 `ok 0 tokens`）：
+  - SSE `data` 中 `{"type":"error"}`、toast 形态 `{"v":{"type":"error"}}`、业务错误包 `{"code":≥40000,"msg":"..."}` 均识别为 `AdapterError`（`extract_sse_error`），网关按失败处理并走渠道故障切换；
+  - `completion` 返回 HTTP 200 但 `content-type` 不是 `text/event-stream`（如 JSON `{"code":40003,"msg":"INVALID_TOKEN"}`）时读包解析并抛 `AdapterError`；
+  - 流正常结束但没有任何正文/思考增量时抛 `AdapterError`（提示 user_token 可能失效/被风控），不再记为成功。
 
 ### 测试
-- 测试数 75 → 78：新增 `tests/test_v06.py`（3 个）：真实抓包事件序列逐条复现（思考不重复、正文 `2` 输出、usage 69、status FINISHED、后续裸增量进正文）、单包快照直达正文、`update_session` 事件名经适配器端到端 MockTransport 验证。
-- 线上真实账号回归：`deepseek-chat`（思考，流式/非流式）正文与 `reasoning_content` 均正常；`web-deepseek` 正常。
+- 测试数 75 → 82：新增 `tests/test_v06.py`（7 个）：真实抓包事件序列逐条复现（思考不重复、正文 `2` 输出、usage 69、status FINISHED、后续裸增量进正文）、单包快照直达正文、`update_session` 事件名经适配器端到端 MockTransport 验证，以及错误对象 / 空流 / HTTP 200 JSON `INVALID_TOKEN` / `extract_sse_error` 四种形态回归。
+- 线上真实账号回归：`web-deepseek`（非思考）正常；`deepseek-chat`（思考）首次调用 `reasoning_content` 正常但正文为空（已由上一条修复）；随后该账号 userToken 被 DeepSeek 返回 `40003 INVALID_TOKEN / 登录信息已失效`（原因未验证，可能为网页端重新登录/刷新导致 token 轮换），适配器现已能明确报错，待更新为最新 user_token 后复测。
 
 ## v0.5.0 — 2026-12-30
 
