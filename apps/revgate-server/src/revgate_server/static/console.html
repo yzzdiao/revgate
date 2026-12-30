@@ -402,7 +402,9 @@ async function copyText(text) {
 
 /* 统一 API 调用：user 模式走 Cookie 会话 /api/*；admin 模式走 X-Admin-Token /admin/api/* */
 async function api(path, opts = {}) {
-  const base = (MODE === "admin" || MODE === "admin_session") ? "/admin/api" : "/api";
+  // /me/* 和 /auth/* 永远属于当前登录用户的个人接口；管理接口才走 /admin/api
+  const personal = path.startsWith("/me") || path.startsWith("/auth");
+  const base = personal ? "/api" : ((MODE === "admin" || MODE === "admin_session") ? "/admin/api" : "/api");
   const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
   if (MODE === "admin") headers["X-Admin-Token"] = TOKEN;
   const res = await fetch(base + path, { ...opts, headers, credentials: "same-origin" });
@@ -557,8 +559,9 @@ async function loadOverview() {
 
 /* ================= 我的 DeepSeek ================= */
 async function loadDeepSeek() {
-  if (isAdminMode()) {
-    $("dsBound").innerHTML = `<div class="card"><div class="empty"><div class="empty-title">管理员视图</div><div class="empty-desc">DeepSeek 账号绑定在普通用户账号里操作；管理员可在「渠道」页统一管理所有渠道。</div></div></div>`;
+  if (MODE === "admin") {
+    // 仅「管理口令」无账号模式不能绑定个人 DeepSeek；用账号密码登录的管理员可以正常绑定
+    $("dsBound").innerHTML = `<div class="card"><div class="empty"><div class="empty-title">请用账号密码登录后绑定</div><div class="empty-desc">管理口令模式没有个人账号；用「杨宗保」这类管理员账号登录即可在「我的 DeepSeek」绑定，或在「渠道」页统一管理所有渠道。</div></div></div>`;
     $("dsBindArea").classList.add("hidden");
     return;
   }

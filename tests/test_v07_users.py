@@ -174,3 +174,12 @@ def test_login_alias_under_admin_prefix(app, client):
     r = c2.post("/admin/api/auth/login", json={"username": "alias-user", "password": "password123"})
     assert r.status_code == 200 and r.json()["username"] == "alias-user"
     assert c2.get("/api/me").status_code == 200
+
+
+def test_console_lets_admin_session_bind_deepseek(client):
+    """管理员账号（账号密码登录）也要能进「我的 DeepSeek」绑定，不能只限普通用户。"""
+    from pathlib import Path
+
+    html = (Path(__file__).resolve().parent.parent / "apps/revgate-server/src/revgate_server/static/console.html").read_text(encoding="utf-8")
+    assert 'if (MODE === "admin") {' in html  # 只有口令模式被拦
+    assert 'const personal = path.startsWith("/me") || path.startsWith("/auth");' in html

@@ -4,7 +4,7 @@
 
 - 定位上对标 [RockChinQ/free-one-api](https://github.com/RockChinQ/free-one-api)，但是 **clean-room 重写**，不复制其任何代码：free-one-api 是 AGPL-3.0（对外提供服务即触发传染），本项目用 MIT，方便你长期迭代、闭源、商用。
 - 技术栈：Python 3.12 + FastAPI + SQLAlchemy 2（async）+ Alembic + uv workspace + pytest。
-- 当前版本 **v0.6.2**，88 个测试全绿。
+- 当前版本 **v0.6.3**，89 个测试全绿。
 - **主要用途：反代 DeepSeek —— 网页版逆向为主（B）、官方 API 为辅（A）**：
   - B：`deepseek-web` 适配器（`userToken` + 本地 wasm 解 PoW + SSE JSON-Patch 增量 + 多轮会话复用，支持深度思考/联网搜索/专家模式组合），部署见 [docs/deepseek-web.md](docs/deepseek-web.md)；
   - A：`deepseek` 适配器（官方 API，带 tools/thinking，Claude Code 经 `/v1/messages` 直连），部署见 [docs/deepseek.md](docs/deepseek.md)；
@@ -107,7 +107,7 @@ revgate/
 ├── docs/{architecture,adapter-guide,deepseek,deepseek-web,free-one-api-study}.md
 ├── CHANGELOG.md
 ├── deploy/                        # 服务器部署件：Nginx 反代配置（HTTP/HTTPS）+ HTTPS 启用脚本
-└── tests/                         # 88 个测试
+└── tests/                         # 89 个测试
 ```
 
 ## 快速开始
