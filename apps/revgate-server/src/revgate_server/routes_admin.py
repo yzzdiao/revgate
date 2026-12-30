@@ -12,6 +12,8 @@ from revgate_core import (
     Channel,
     RequestLog,
     User,
+    UserSession,
+    hash_key,
     adapter_info,
     get_adapter_class,
     hash_key,
@@ -28,15 +30,33 @@ from .schemas import ChannelCreate, ChannelUpdate, KeyCreate, KeyUpdate
 router = APIRouter(prefix="/admin/api")
 
 
-def require_admin(request: Request) -> None:
+async def require_admin(request: Request) -> None:
+    """管理员鉴权：支持 ① admin.token（X-Admin-Token / Bearer）② 控制台会话（Cookie）且账号 role=admin。"""
     cfg = request.app.state.config
     token = request.headers.get("X-Admin-Token") or ""
     if not token:
         auth = request.headers.get("Authorization") or ""
         if auth.lower().startswith("bearer "):
             token = auth[7:].strip()
-    if not token or not safe_equals(token, cfg.admin.token):
-        raise HTTPException(status_code=401, detail="invalid admin token")
+    if token and safe_equals(token, cfg.admin.token):
+        return
+    # 回退：管理员账号的登录会话
+    raw = request.cookies.get("revgate_session") or ""
+    if raw:
+        from datetime import timezone
+
+        db = request.app.state.db
+        async with db.session() as s:
+            sess = (
+                await s.execute(select(UserSession).where(UserSession.token_hash == hash_key(raw)))
+            ).scalar_one_or_none()
+            if sess is not None:
+                exp = sess.expires_at if sess.expires_at.tzinfo else sess.expires_at.replace(tzinfo=timezone.utc)
+                if exp >= utcnow():
+                    user = await s.get(User, sess.user_id)
+                    if user is not None and user.enabled and user.role == "admin":
+                        return
+    raise HTTPException(status_code=401, detail="invalid admin token")
 
 
 def _iso(dt):
@@ -271,8 +291,10 @@ async def update_user(request: Request, user_id: int, body: dict) -> dict:
             raise HTTPException(status_code=404, detail="user not found")
         if "enabled" in body:
             u.enabled = bool(body["enabled"])
+        if body.get("role") in ("admin", "user"):
+            u.role = body["role"]
         await s.commit()
-        return {"ok": True, "id": u.id, "enabled": u.enabled}
+        return {"ok": True, "id": u.id, "enabled": u.enabled, "role": u.role}
 
 
 @router.delete("/users/{user_id}", dependencies=[Depends(require_admin)])

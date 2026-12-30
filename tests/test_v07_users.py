@@ -142,3 +142,25 @@ def test_cached_response_not_leaked_across_keys(app, client, admin_headers):
     assert r1.status_code == 200 and r1.headers.get("x-revgate-cache") != "hit"
     r2 = c2.post("/v1/chat/completions", headers={"Authorization": f"Bearer {k2}"}, json=payload)
     assert r2.status_code == 200 and r2.headers.get("x-revgate-cache") != "hit"
+
+
+def test_admin_role_account_can_login_and_use_admin_api_with_cookie(app, client, admin_headers):
+    _register(client, "boss")
+    assert client.get("/api/me").json()["role"] == "user"
+    # 普通用户的会话不能访问管理 API
+    assert client.get("/admin/api/channels").status_code == 401
+    uid = client.get("/api/me").json()["id"]
+    # 管理员用 admin token 把该账号提为 admin
+    r = client.post("/admin/api/keys", json={"name": "tmp"}, headers=admin_headers)
+    assert r.status_code == 200
+    r = client.patch(f"/admin/api/users/{uid}", headers=admin_headers, json={"role": "admin"})
+    assert r.status_code == 200 and r.json()["role"] == "admin"
+    # 同一个 Cookie 会话现在可以走管理 API（不再需要输入管理口令）
+    assert client.get("/api/me").json()["role"] == "admin"
+    assert client.get("/admin/api/channels").status_code == 200
+    assert client.get("/admin/api/users").status_code == 200
+    # 重新登录时返回 role=admin（前端据此进入管理员视图）
+    client.post("/api/auth/logout")
+    login = client.post("/api/auth/login", json={"username": "boss", "password": "password123"})
+    assert login.json()["role"] == "admin"
+    assert client.get("/admin/api/overview").status_code == 200
