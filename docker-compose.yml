@@ -4,7 +4,7 @@
 services:
   revgate:
     build: .
-    image: revgate:0.7.1
+    image: revgate:0.7.2
     container_name: revgate
     restart: unless-stopped
     ports:

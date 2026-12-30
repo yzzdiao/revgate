@@ -54,12 +54,13 @@ def test_channel_crud(client, admin_headers):
     assert client.get("/admin/api/channels", headers=admin_headers).json()["items"] == []
 
 
-def test_key_crud_and_raw_key_only_shown_once(client, admin_headers):
+def test_key_crud_and_key_list_exposes_copyable_key(client, admin_headers):
     r = client.post("/admin/api/keys", json={"name": "app1"}, headers=admin_headers)
     body = r.json()
     assert body["key"].startswith("sk-rev-")
     ks = client.get("/admin/api/keys", headers=admin_headers).json()["items"]
-    assert len(ks) == 1 and "key" not in ks[0] and ks[0]["key_preview"].startswith("sk-rev-")
+    # v0.7.2 起列表返回完整 key 供控制台快捷复制（key_preview 仍保留）
+    assert len(ks) == 1 and ks[0]["key"] == body["key"] and ks[0]["key_preview"].startswith("sk-rev-")
 
     kid = body["id"]
     assert client.patch(f"/admin/api/keys/{kid}", json={"enabled": False}, headers=admin_headers).json()["enabled"] is False

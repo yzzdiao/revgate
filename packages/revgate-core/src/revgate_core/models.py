@@ -77,6 +77,8 @@ class ApiKey(Base):
     name: Mapped[str] = mapped_column(String(64), default="")
     key_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     key_preview: Mapped[str] = mapped_column(String(64), default="")
+    # 明文 Key（自建实例方便随时在控制台复制；旧数据/迁移前的 Key 为 NULL，可点「重置令牌」重新生成）
+    key_plain: Mapped[str | None] = mapped_column(String(128), nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     request_count: Mapped[int] = mapped_column(Integer, default=0)
     # 配额：0 表示不限。used_tokens 累计成功请求消耗的总 tokens

@@ -300,6 +300,17 @@
         <div><h2>令牌</h2><p>每个用户只看到和管理自己的 API Key；删除前请确认没有客户端在用</p></div>
         <button class="btn btn-primary" onclick="toggleKeyForm()">新建令牌</button>
       </div>
+      <div class="card" style="margin-bottom:16px;padding:14px 16px">
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between">
+          <div style="min-width:0"><div class="label">API 地址（OpenAI 兼容）</div><div class="mono" id="keyApiBase" style="word-break:break-all"></div></div>
+          <button class="btn btn-sm" onclick="copyText(API_BASE, 'API 地址已复制')">复制地址</button>
+        </div>
+        <div style="height:1px;background:var(--line);margin:10px 0"></div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between">
+          <div style="min-width:0"><div class="label">Anthropic 兼容地址（Claude 协议客户端用）</div><div class="mono" id="keyAnthropicBase" style="word-break:break-all"></div></div>
+          <button class="btn btn-sm" onclick="copyText(location.origin, 'Anthropic 地址已复制')">复制地址</button>
+        </div>
+      </div>
       <div class="form-panel hidden" id="keyForm">
         <div class="form-grid">
           <div class="field col-4"><label for="keyName">名称</label><input id="keyName" type="text" placeholder="例如 我的笔记本" /></div>
@@ -310,7 +321,10 @@
       </div>
       <div class="key-banner hidden" id="keyBanner">
         <div><div style="font-weight:600;margin-bottom:2px">新令牌已生成，只显示这一次</div><div class="mono" id="keyBannerVal"></div></div>
-        <button class="btn btn-sm" onclick="copyText(document.getElementById('keyBannerVal').textContent)">复制</button>
+        <div class="actions">
+          <button class="btn btn-sm btn-primary" onclick="copyText(document.getElementById('keyBannerVal').textContent, '令牌已复制')">复制令牌</button>
+          <button class="btn btn-sm" onclick="copyText(API_BASE, 'API 地址已复制')">复制 API 地址</button>
+        </div>
       </div>
       <div class="card">
         <div class="table-wrap"><table>
@@ -404,9 +418,19 @@ function toast(msg, ms = 2600) {
   const t = $("toast"); t.textContent = msg; t.classList.add("show");
   clearTimeout(t._timer); t._timer = setTimeout(() => t.classList.remove("show"), ms);
 }
-async function copyText(text) {
-  try { await navigator.clipboard.writeText(text); toast("已复制到剪贴板"); }
-  catch { toast("复制失败，请手动选择复制"); }
+async function copyText(text, label = "已复制到剪贴板") {
+  try {
+    if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); toast(label); return; }
+  } catch {}
+  // 兜底：老 WebView / 非安全上下文用 execCommand
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.top = "-1000px"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    toast(ok ? label : "复制失败，请长按选择复制");
+  } catch { toast("复制失败，请长按选择复制"); }
 }
 
 /* 统一 API 调用：user 模式走 Cookie 会话 /api/*；admin 模式走 X-Admin-Token /admin/api/* */
@@ -709,12 +733,32 @@ function toggleKeyForm(show) {
   f.classList.toggle("hidden", !next);
   if (next) $("keyName").focus();
 }
+let KEYS = [];
+function copyKeyById(id) {
+  const k = KEYS.find((x) => x.id === id);
+  if (!k || !k.key) return toast("这把令牌没有保存明文，请点「重置令牌」重新生成");
+  copyText(k.key, "令牌已复制");
+}
+async function rotateKey(id, name) {
+  const ok = await confirmDialog({ title: "重置令牌？", desc: `「${name || "未命名"}」的旧令牌会立刻失效，需要把新令牌重新填到客户端里。`, okText: "重置并生成新令牌", danger: true });
+  if (!ok) return;
+  try {
+    const r = await api((isAdminMode() ? "/keys/" : "/me/keys/") + id + "/rotate", { method: "POST" });
+    $("keyBannerVal").textContent = r.key;
+    $("keyBanner").classList.remove("hidden");
+    toast("已重置，旧令牌已失效，请复制新令牌", 3500);
+    await loadKeys();
+  } catch (e) { toast("重置失败: " + e.message, 4000); }
+}
 async function loadKeys() {
   try {
     const isAdmin = isAdminMode();
     $("keyOwnerTh").classList.toggle("hidden", !isAdmin);
+    $("keyApiBase").textContent = API_BASE;
+    $("keyAnthropicBase").textContent = location.origin;
     const d = await api(isAdmin ? "/keys" : "/me/keys");
     const rows = d.items || [];
+    KEYS = rows;
     if (!rows.length) {
       $("keyBody").innerHTML = `<tr><td colspan="9"><div class="empty"><div class="empty-title">还没有令牌</div><div class="empty-desc">令牌就是调用网关 API 的密钥，每个用户管理自己的</div><button class="btn btn-primary" onclick="toggleKeyForm(true)">新建令牌</button></div></td></tr>`;
       return;
@@ -729,6 +773,7 @@ async function loadKeys() {
       <td>${fmtTime(k.last_used_at)}</td>
       <td>${k.enabled ? '<span class="chip chip-ok">启用中</span>' : '<span class="chip chip-off">已停用</span>'}</td>
       <td><div class="actions">
+        ${k.key ? `<button class="btn btn-sm btn-primary" onclick="copyKeyById(${k.id})">复制令牌</button>` : `<button class="btn btn-sm" onclick="rotateKey(${k.id}, '${esc(k.name).replace(/'/g, "\\'")}')">重置令牌</button>`}
         <button class="btn btn-sm" onclick="toggleKey(${k.id}, ${!k.enabled})">${k.enabled ? "停用" : "启用"}</button>
         <button class="btn btn-sm btn-danger" onclick="delKey(${k.id}, '${esc(k.name).replace(/'/g, "\\'")}')">删除</button>
       </div></td></tr>`).join("");

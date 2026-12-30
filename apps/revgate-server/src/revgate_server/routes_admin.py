@@ -90,6 +90,7 @@ def key_out(k: ApiKey) -> dict:
         "name": k.name,
         "user_id": getattr(k, "user_id", None),
         "key_preview": k.key_preview,
+        "key": k.key_plain or "",
         "enabled": k.enabled,
         "request_count": k.request_count,
         "quota_tokens": k.quota_tokens,
@@ -318,6 +319,7 @@ async def create_key(request: Request, body: KeyCreate) -> dict:
             name=body.name,
             key_hash=hash_key(raw),
             key_preview=mask_key(raw),
+            key_plain=raw,
             quota_tokens=body.quota_tokens,
             rpm_limit=body.rpm_limit,
         )
@@ -347,6 +349,24 @@ async def update_key(request: Request, key_id: int, body: KeyUpdate) -> dict:
         await s.commit()
         await s.refresh(k)
         return key_out(k)
+
+
+@router.post("/keys/{key_id}/rotate", dependencies=[Depends(require_admin)])
+async def rotate_key_admin(request: Request, key_id: int) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        k = await s.get(ApiKey, key_id)
+        if k is None:
+            raise HTTPException(status_code=404, detail="key not found")
+        raw = new_api_key()
+        k.key_hash = hash_key(raw)
+        k.key_preview = mask_key(raw)
+        k.key_plain = raw
+        await s.commit()
+        await s.refresh(k)
+        out = key_out(k)
+    out["key"] = raw
+    return out
 
 
 @router.delete("/keys/{key_id}", dependencies=[Depends(require_admin)])

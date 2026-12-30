@@ -182,6 +182,7 @@ def _user_key_out(k: ApiKey) -> dict:
         "id": k.id,
         "name": k.name,
         "key_preview": k.key_preview,
+        "key": getattr(k, "key_plain", None) or "",
         "enabled": k.enabled,
         "request_count": k.request_count,
         "quota_tokens": k.quota_tokens,
@@ -212,6 +213,7 @@ async def create_my_key(request: Request, body: KeyCreate, user: User = Depends(
             user_id=user.id,
             key_hash=hash_key(raw),
             key_preview=mask_key(raw),
+            key_plain=raw,
             quota_tokens=body.quota_tokens,
             rpm_limit=body.rpm_limit,
         )
@@ -241,6 +243,25 @@ async def update_my_key(request: Request, key_id: int, body: KeyUpdate, user: Us
         await s.commit()
         await s.refresh(k)
         return _user_key_out(k)
+
+
+@router.post("/me/keys/{key_id}/rotate")
+async def rotate_my_key(request: Request, key_id: int, user: User = Depends(get_current_user)) -> dict:
+    """重置令牌：生成新明文并作废旧 Key（老数据没有明文时也能用它拿回可复制的令牌）。"""
+    db = request.app.state.db
+    async with db.session() as s:
+        k = await s.get(ApiKey, key_id)
+        if k is None or k.user_id != user.id:
+            raise HTTPException(status_code=404, detail="令牌不存在")
+        raw = new_api_key()
+        k.key_hash = hash_key(raw)
+        k.key_preview = mask_key(raw)
+        k.key_plain = raw
+        await s.commit()
+        await s.refresh(k)
+        out = _user_key_out(k)
+    out["key"] = raw
+    return out
 
 
 @router.delete("/me/keys/{key_id}")

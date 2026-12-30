@@ -237,3 +237,25 @@ def test_deepseek_qr_login_flow(app, client, monkeypatch):
     assert len(chans) == 1 and chans[0]["name"] == "deepseek-qrcarol"
     # 会话已被清理
     assert client.get(f"/api/me/deepseek/qr/{sid}").status_code == 404
+
+
+def test_key_is_copyable_and_rotatable(app, client, admin_headers):
+    """令牌列表返回完整 Key 供快捷复制；重置令牌后旧 Key 失效、新 Key 可用。"""
+    _register(client, "copier")
+    created = client.post("/api/me/keys", json={"name": "copy-me"}).json()
+    raw, kid = created["key"], created["id"]
+    items = client.get("/api/me/keys").json()["items"]
+    assert items[0]["key"] == raw  # 列表里能拿到完整令牌用于复制
+    client.post("/admin/api/channels", headers=admin_headers, json={"name": "copy-ch", "type": "mock-echo", "models": ["copy-model"]})
+    h = {"Authorization": f"Bearer {raw}"}
+    assert client.post("/v1/chat/completions", headers=h, json={"model": "copy-model", "messages": [{"role": "user", "content": "hi"}]}).status_code == 200
+    # 重置
+    rotated = client.post(f"/api/me/keys/{kid}/rotate").json()
+    new_raw = rotated["key"]
+    assert new_raw != raw and rotated["key_preview"] != created["key_preview"]
+    assert client.post("/v1/chat/completions", headers=h, json={"model": "copy-model", "messages": [{"role": "user", "content": "hi"}]}).status_code == 401
+    h2 = {"Authorization": f"Bearer {new_raw}"}
+    assert client.post("/v1/chat/completions", headers=h2, json={"model": "copy-model", "messages": [{"role": "user", "content": "hi"}]}).status_code == 200
+    # 管理员列表也能复制到明文
+    admin_keys = client.get("/admin/api/keys", headers=admin_headers).json()["items"]
+    assert any(k["id"] == kid and k["key"] == new_raw for k in admin_keys)

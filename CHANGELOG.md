@@ -1,5 +1,13 @@
 # 变更日志
 
+## v0.7.2 — 2026-12-30
+
+- **令牌与地址快捷复制**：
+  - `api_keys.key_plain`（迁移 `0004_key_plain`）保存明文令牌，`/api/me/keys`、`/admin/api/keys` 返回完整 `key`；控制台令牌列表每行新增「复制令牌」按钮（旧的、迁移前创建的令牌没有明文时显示「重置令牌」）；
+  - 新增 `POST /api/me/keys/{id}/rotate`、`POST /admin/api/keys/{id}/rotate`：生成新令牌并让旧令牌立刻失效；
+  - 「令牌」页顶部固定展示 **API 地址（OpenAI 兼容 `…/v1`）** 与 **Anthropic 兼容地址**，各带「复制地址」按钮；新令牌横幅也加了「复制令牌 / 复制 API 地址」；
+  - `copyText` 增加 `execCommand('copy')` 兜底，手机 WebView/非安全上下文也能复制。
+
 ## v0.7.1 — 2026-12-30
 
 - 修复扫码轮询假报错：DeepSeek 的 `localStorage.userToken` 是 JSON 包装 `{"value": null|"<token>", "__version": "0"}`，之前把整段 JSON 当 token 去校验导致未扫码就报校验失败；现在解析出 `value`，为空视为未登录继续等待。
