@@ -38,6 +38,15 @@ _CLIENT_SIDE_HINTS = (
 )
 
 
+# 「渠道账号掉登录」类错误：展示时翻译成可操作指引
+_AUTH_HINT_WORDS = ("invalid_token", "authorization failed", "authorization required", "please log in again", "token 失效", "登录已过期")
+
+
+def is_token_expired_error(message: str) -> bool:
+    low = (message or "").lower()
+    return any(h in low for h in _AUTH_HINT_WORDS)
+
+
 def is_client_side_error(message: str) -> bool:
     low = (message or "").lower()
     return any(h.lower() in low for h in _CLIENT_SIDE_HINTS)
@@ -212,6 +221,8 @@ class GatewayService:
             reason = (c.last_error or "").strip().replace("\n", " ")
             if len(reason) > 160:
                 reason = reason[:160] + "…"
+            if is_token_expired_error(reason):
+                reason = "账号已在 DeepSeek 侧登出（token 失效），请到「我的 DeepSeek」重新扫码登录"
             notes.append(f"{c.name}：{reason or '不健康（原因未记录）'}")
         if not notes:
             return ""

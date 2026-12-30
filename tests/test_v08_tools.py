@@ -214,7 +214,7 @@ def test_unhealthy_channel_reason_surfaces_in_error():
         owner_id=1,
     )
     hint = GatewayService._unhealthy_hint([ch], "deepseek-chat", None)
-    assert "deepseek-杨宗保" in hint and "登出" in hint
+    assert "deepseek-杨宗保" in hint and "重新扫码登录" in hint
 
 
 def test_auth_error_gets_actionable_hint():
