@@ -543,7 +543,7 @@ async def _qr_screenshot(engine: dict[str, Any]) -> str | None:
 async def _qr_read_token(engine: dict[str, Any]) -> str:
     """从页面 localStorage.userToken 读取登录后的 token（未登录返回空串）。"""
     try:
-        token = await engine["page"].evaluate(
+        raw = await engine["page"].evaluate(
             """() => {
               try {
                 const t = window.localStorage.getItem('userToken') || '';
@@ -551,7 +551,18 @@ async def _qr_read_token(engine: dict[str, Any]) -> str:
               } catch (e) { return ''; }
             }"""
         )
-        return str(token or "").strip()
+        raw = str(raw or "").strip()
+        if not raw:
+            return ""
+        # DeepSeek 的 localStorage.userToken 是 JSON 包装：{"value": "<token>" | null, "__version": "0"}
+        if raw.startswith("{"):
+            try:
+                obj = json.loads(raw)
+                val = obj.get("value") if isinstance(obj, dict) else None
+                return str(val or "").strip()
+            except ValueError:
+                return ""
+        return raw
     except Exception:  # noqa: BLE001
         return ""
 

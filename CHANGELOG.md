@@ -1,5 +1,9 @@
 # 变更日志
 
+## v0.7.1 — 2026-12-30
+
+- 修复扫码轮询假报错：DeepSeek 的 `localStorage.userToken` 是 JSON 包装 `{"value": null|"<token>", "__version": "0"}`，之前把整段 JSON 当 token 去校验导致未扫码就报校验失败；现在解析出 `value`，为空视为未登录继续等待。
+
 ## v0.7.0 — 2026-12-30
 
 - **站内微信扫码登录 DeepSeek**（更正 v0.6 的错误结论：DeepSeek 登录页确实有「微信扫码登录」，free-one-api 是用真实浏览器 + noVNC 让人扫的）：
