@@ -317,7 +317,7 @@ def _web_adapter(record, **extra) -> DeepSeekWebAdapter:
 
 async def test_deepseek_web_streams_reasoning_and_content_and_reuses_session():
     record: dict = {}
-    adapter = _web_adapter(record)
+    adapter = _web_adapter(record, sticky_single_turn=False)
 
     # 第 1 轮：新建会话，完整历史拼成 prompt，无 parent_message_id；默认 web-deepseek 不开思考
     req1 = ChatRequest(model="web-deepseek", messages=[{"role": "user", "content": "第一问"}])
@@ -363,7 +363,7 @@ async def test_deepseek_web_streams_reasoning_and_content_and_reuses_session():
     assert c2["payload"]["prompt"] == "第二问"
     assert c2["payload"]["thinking_enabled"] is True
 
-    # 第 3 轮：换话题（首条 user 变了）→ 新建会话 sess-2
+    # 第 3 轮：换话题（首条 user 变了）→ 新建会话 sess-2（本用例关闭粘性单轮模式）
     req3 = ChatRequest(model="web-deepseek-search", messages=[{"role": "user", "content": "新话题"}])
     await _collect(adapter, req3)
     assert record["sessions"] == 2
@@ -387,10 +387,11 @@ async def test_deepseek_web_upstream_error_is_adapter_error():
 
 
 async def test_deepseek_web_test_uses_session_create():
+    # v0.7.3 起心跳改用 create_pow_challenge，不创建 chat_session（避免网页端多出空对话）
     def ok_handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/api/v0/chat_session/create"
+        assert request.url.path == "/api/v0/chat/create_pow_challenge"
         assert request.headers["authorization"] == "Bearer good"
-        return httpx.Response(200, json={"code": 0, "data": {"biz_code": 0, "biz_data": {"chat_session": {"id": "x"}}}})
+        return httpx.Response(200, json={"code": 0, "data": {"biz_code": 0, "biz_data": {"challenge": {"algorithm": "x", "challenge": "c", "salt": "s", "signature": "sig", "difficulty": 1}}}})
 
     adapter = DeepSeekWebAdapter({"user_token": "good", "_transport": httpx.MockTransport(ok_handler)})
     assert await adapter.test() == (True, "ok")

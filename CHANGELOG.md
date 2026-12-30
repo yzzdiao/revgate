@@ -1,5 +1,14 @@
 # 变更日志
 
+## v0.7.3
+
+- DeepSeek 网页版会话复用增强（始终在同一个网页会话里继续聊）：
+  - 兼容客户端回放上轮 assistant 时的空白、换行、首尾截断差异（归一化 + 长文本前缀匹配），不再动不动新建会话；
+  - 支持请求体里的 `conversation_id` / `chat_id` / `session_id` / `conversation` 显式锚定会话槽；
+  - 新增「粘性单轮」模式（`config.sticky_single_turn`，默认开启）：客户端每次只发一条 user 消息不带历史时，续用最近一条远端会话；设为 `false` 可恢复一首条 user 定槽的旧行为；
+- `deepseek_web.test()` 心跳/测试连接改用 `create_pow_challenge` 校验，不再调用 `chat_session/create`，避免每 30 分钟看门狗在网页端生成一个空对话；
+- 测试 95 个全绿。
+
 ## v0.7.2 — 2026-12-30
 
 - **令牌与地址快捷复制**：

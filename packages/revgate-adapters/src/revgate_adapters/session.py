@@ -73,8 +73,36 @@ def flatten_messages(messages: list[dict[str, Any]]) -> str:
     return "\n\n".join(parts)
 
 
-def conversation_fingerprint(messages: list[dict[str, Any]]) -> str:
-    """对话指纹：首条 user 消息的 sha1（同主题对话才会落到同一个会话槽）。"""
+def normalize_text(text: str) -> str:
+    """归一化文本用于比对：去掉零宽字符、压缩连续空白、去首尾空白。"""
+    if not text:
+        return ""
+    t = str(text).replace("\u200b", "").replace("\ufeff", "")
+    return " ".join(t.split())
+
+
+def assistant_matches(client_prev: str, last_assistant: str) -> bool:
+    """客户端回放的 assistant 正文是否等于我们上一轮返回的正文。
+
+    允许空白差异与客户端截断/补尾（长度 ≥20 时前缀包含也算同一轮），
+    避免因为换行、markdown 尾随空格导致每轮都新建远端会话。
+    """
+    a = normalize_text(client_prev)
+    b = normalize_text(last_assistant)
+    if not a or not b:
+        return a == b
+    if a == b:
+        return True
+    if len(a) >= 20 and len(b) >= 20 and (a.startswith(b) or b.startswith(a)):
+        return True
+    return False
+
+
+def conversation_fingerprint(messages: list[dict[str, Any]], conversation_id: str | None = None) -> str:
+    """对话指纹：优先用客户端显式传的 conversation_id（chat_id/session_id），
+    否则用首条 user 消息的 sha1（同主题对话才会落到同一个会话槽）。"""
+    if conversation_id:
+        return "cid:" + hashlib.sha1(str(conversation_id).encode("utf-8")).hexdigest()
     for m in messages or []:
         if str(m.get("role")) == "user":
             return hashlib.sha1(text_of(m.get("content")).encode("utf-8")).hexdigest()
@@ -143,10 +171,21 @@ class ConversationStore:
     def clear(self) -> None:
         self._records.clear()
 
-    def plan_turn(self, messages: list[dict[str, Any]]) -> TurnPlan:
-        """判断本轮能否续用旧远端会话，并给出要发给上游的 prompt。"""
+    def plan_turn(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        conversation_id: str | None = None,
+        sticky_single_turn: bool = False,
+    ) -> TurnPlan:
+        """判断本轮能否续用旧远端会话，并给出要发给上游的 prompt。
+
+        - ``conversation_id``：客户端显式给的对话 id（chat_id/session_id），有则优先按它挂会话槽；
+        - ``sticky_single_turn``：客户端每次只发一条 user 消息（不带历史）时，
+          沿用最近一条远端会话，保证始终在同一个网页会话里聊下去。
+        """
         msgs = [m for m in (messages or []) if isinstance(m, dict)]
-        fp = conversation_fingerprint(msgs)
+        fp = conversation_fingerprint(msgs, conversation_id)
         rec = self.get(fp)
         tail = msgs[-1] if msgs else {}
         tail_is_user = str(tail.get("role")) == "user"
@@ -158,8 +197,24 @@ class ConversationStore:
             and bool(rec.remote_session_id)
             and tail_is_user
             and assistant_prev is not None
-            and assistant_prev == rec.last_assistant.strip()
+            and assistant_matches(assistant_prev, rec.last_assistant)
         )
+        # 粘性单轮模式：只有一条 user 消息、没带历史时，续用最近更新的那条远端会话
+        if (
+            not can_reuse
+            and sticky_single_turn
+            and tail_is_user
+            and assistant_prev is None
+            and sum(1 for m in msgs if str(m.get("role")) == "user") == 1
+            and len(self._records) > 0
+        ):
+            last_key = next(reversed(self._records))
+            sticky = self._records[last_key]
+            if sticky.remote_session_id:
+                self._records.move_to_end(last_key)
+                sticky.turns += 1
+                return TurnPlan(reuse=True, prompt=last_user, record=sticky, is_new_remote_session=False)
+
         if can_reuse:
             rec.turns += 1
             return TurnPlan(reuse=True, prompt=last_user, record=rec, is_new_remote_session=False)

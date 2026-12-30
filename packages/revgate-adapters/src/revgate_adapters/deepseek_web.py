@@ -484,9 +484,14 @@ class DeepSeekWebAdapter(Adapter):
 
     # ---- 心跳 ----
     async def test(self) -> tuple[bool, str]:
+        # 用 create_pow_challenge 做连通/鉴权体检：不创建 chat_session，避免每次心跳/点测试都在网页端多出一个空对话
         try:
             async with self._client() as client:
-                r = await client.post(f"{self._base_url()}{SESSION_CREATE_PATH}", json={}, headers=self._headers())
+                r = await client.post(
+                    f"{self._base_url()}{CHALLENGE_PATH}",
+                    json={"target_path": COMPLETION_PATH},
+                    headers=self._headers(),
+                )
             if r.status_code == 401:
                 return False, "HTTP 401: userToken 无效或已过期，请重新登录 chat.deepseek.com 复制 localStorage.userToken"
             try:
@@ -504,7 +509,18 @@ class DeepSeekWebAdapter(Adapter):
     async def chat(self, req: ChatRequest) -> AsyncIterator[Delta]:
         if not (self.config.get("user_token") or self.config.get("token")):
             raise AdapterError("deepseek-web 未配置 user_token")
-        plan: TurnPlan = self.store.plan_turn(req.messages)
+        extra = req.extra or {}
+        conv_id = (
+            extra.get("conversation_id")
+            or extra.get("chat_id")
+            or extra.get("session_id")
+            or extra.get("conversation")
+        )
+        plan: TurnPlan = self.store.plan_turn(
+            req.messages,
+            conversation_id=str(conv_id) if conv_id else None,
+            sticky_single_turn=bool(self.config.get("sticky_single_turn", True)),
+        )
         switches = self._resolve_switches(req.model, req.extra or {})
         st = _StreamState()
 
