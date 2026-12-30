@@ -94,11 +94,13 @@
         <div class="field"><label>并发上限（0=不限）</label><input id="chMaxConc" type="number" value="0" min="0" style="width:90px" /></div>
         <button class="primary" onclick="createChannel()">创建</button>
       </div>
-      <div class="field" style="margin-top:10px"><label>配置 JSON（按适配器模板填写）</label><textarea id="chConfig"></textarea></div>
+      <div class="field" style="margin-top:10px"><label>配置 JSON（按适配器模板填写）</label><textarea id="chConfig"></textarea>
+        <div id="chAdapterNote" class="muted" style="font-size:12px;max-width:620px;margin-top:4px"></div></div>
+      <div class="field" style="margin-top:10px"><label>模型映射 JSON（客户端模型名 → 上游模型名，可留空 {}）</label><textarea id="chMapping" style="min-height:60px" placeholder='{"gpt-4o":"deepseek-chat"}'></textarea></div>
     </div>
     <div class="card">
       <h2>渠道列表</h2>
-      <table><thead><tr><th>ID</th><th>名称</th><th>类型</th><th>模型</th><th>优先级</th><th>权重</th><th>并发</th><th>状态</th><th>最近错误</th><th>操作</th></tr></thead><tbody id="chBody"></tbody></table>
+      <table><thead><tr><th>ID</th><th>名称</th><th>类型</th><th>模型</th><th>模型映射</th><th>优先级</th><th>权重</th><th>并发</th><th>状态</th><th>最近错误</th><th>操作</th></tr></thead><tbody id="chBody"></tbody></table>
     </div>
   </section>
 
@@ -220,6 +222,9 @@ function fillTemplate() {
   const type = document.getElementById("chType").value;
   const a = ADAPTERS.find((x) => x.type === type);
   document.getElementById("chConfig").value = JSON.stringify(a ? a.config_template : {}, null, 2);
+  const caps = a && a.capabilities ? a.capabilities : null;
+  const capText = caps ? `能力: 流式=${caps.stream ? "✓" : "✗"} 函数调用=${caps.function_call ? "✓" : "✗"} 多轮=${caps.multi_round ? "✓" : "✗"}` : "";
+  document.getElementById("chAdapterNote").textContent = [capText, a && a.config_comment ? a.config_comment : ""].filter(Boolean).join(" ｜ ");
 }
 
 async function loadChannels() {
@@ -229,24 +234,28 @@ async function loadChannels() {
       : (c.healthy ? '<span class="tag ok">健康</span>' : `<span class="tag bad">异常 ×${c.fail_count}</span>`);
     return `<tr>
       <td>${c.id}</td><td>${esc(c.name)}</td><td class="mono">${esc(c.type)}</td>
-      <td class="mono">${esc(c.models.join(", "))}</td><td>${c.priority}</td><td>${c.weight}</td><td>${c.max_concurrency || "∞"}</td><td>${status}</td>
+      <td class="mono">${esc(c.models.join(", "))}</td>
+      <td class="mono">${esc(Object.keys(c.model_mapping || {}).length ? JSON.stringify(c.model_mapping) : "-")}</td>
+      <td>${c.priority}</td><td>${c.weight}</td><td>${c.max_concurrency || "∞"}</td><td>${status}</td>
       <td class="err">${esc(c.last_error || "")}</td>
       <td style="white-space:nowrap">
         <button class="ghost" onclick="testChannel(${c.id})">测试</button>
         <button class="ghost" onclick="toggleChannel(${c.id}, ${!c.enabled})">${c.enabled ? "停用" : "启用"}</button>
         <button class="danger" onclick="delChannel(${c.id})">删除</button>
       </td></tr>`;
-  }).join("") || '<tr><td colspan="10" class="muted">还没有渠道</td></tr>';
+  }).join("") || '<tr><td colspan="11" class="muted">还没有渠道</td></tr>';
 }
 
 async function createChannel() {
   try {
     const cfg = JSON.parse(document.getElementById("chConfig").value || "{}");
+    const mapping = JSON.parse(document.getElementById("chMapping").value || "{}");
     const modelsRaw = document.getElementById("chModels").value.trim();
     const body = {
       name: document.getElementById("chName").value.trim(),
       type: document.getElementById("chType").value,
       config: cfg,
+      model_mapping: mapping,
       priority: parseInt(document.getElementById("chPriority").value || "10", 10),
       weight: parseInt(document.getElementById("chWeight").value || "1", 10),
       max_concurrency: parseInt(document.getElementById("chMaxConc").value || "0", 10),

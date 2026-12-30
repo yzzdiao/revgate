@@ -11,6 +11,8 @@ class ChannelCreate(BaseModel):
     type: str = Field(min_length=1, max_length=64)
     config: dict[str, Any] = Field(default_factory=dict)
     models: list[str] | None = None  # 不填则取适配器的 supported_models()
+    # 客户端模型名 → 上游模型名（映射的键也算渠道可接的模型名；选中后把请求里的 model 改写成值）
+    model_mapping: dict[str, str] = Field(default_factory=dict)
     priority: int = 10
     weight: int = Field(default=1, ge=1)
     max_concurrency: int = Field(default=0, ge=0)
@@ -21,6 +23,7 @@ class ChannelUpdate(BaseModel):
     name: str | None = None
     config: dict[str, Any] | None = None
     models: list[str] | None = None
+    model_mapping: dict[str, str] | None = None
     priority: int | None = None
     weight: int | None = Field(default=None, ge=1)
     max_concurrency: int | None = Field(default=None, ge=0)

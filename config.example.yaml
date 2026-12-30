@@ -23,6 +23,10 @@ logging:
 gateway:
   # 首 token 超时（秒）：适配器超过这个时间还没吐第一个字就判定失败并切换候选渠道；0 = 不限制
   first_token_timeout: 30
+  # 同优先级内的渠道调度策略：
+  #   balanced —— 最近使用时间 + 在途请求数惩罚（默认；适合网页会话型逆向渠道，自然错峰轮转）
+  #   priority —— 平滑加权轮询，按渠道 weight 分流（适合官方 API 多 Key 池）
+  balance_strategy: balanced
   # Anthropic→OpenAI 翻译时，给带 tool_calls 的历史 assistant 消息补 reasoning_content 字段
   # （DeepSeek 带 tools 时强制要求回传 reasoning_content，缺失会 400；换用严格拒绝未知字段的上游时可设为 false）
   inject_reasoning_content: true
@@ -49,6 +53,11 @@ adapters:
     models: ["deepseek-flash", "deepseek-v4-pro"]
     thinking: {type: enabled}      # 渠道默认开启思考；请求里显式传 thinking/reasoning_effort 时以请求为准
     reasoning_effort: high         # low / high / max
+  # DeepSeek 网页版逆向渠道（B 通道）：需要 wasmtime + 自备 userToken 与 sha3_wasm_bg.wasm，详见 docs/deepseek-web.md
+  deepseek-web:
+    base_url: https://chat.deepseek.com
+    max_cached_sessions: 8
+    timeout: 300
   mock-echo:
     models: ["mock-gpt"]
     prefix: "echo: "

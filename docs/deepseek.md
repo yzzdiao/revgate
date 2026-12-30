@@ -1,5 +1,7 @@
 # 反代 DeepSeek 部署与使用指南
 
+> 本文只讲 **A 通道（DeepSeek 官方 API）**。**B 通道（网页版逆向，主通道）** 的部署与「B 主 A 辅」双渠道统一模型名配置见 [docs/deepseek-web.md](deepseek-web.md)。
+
 > 适用版本：RevGate v0.3.0+。目标：把 DeepSeek 官方 API 作为上游，经 RevGate 对外统一暴露 OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 两个入口。
 > DeepSeek 官方文档要点（2026-12 核对）：OpenAI 格式 base_url 为 `https://api.deepseek.com`（`/v1` 亦可）、Anthropic 格式为 `https://api.deepseek.com/anthropic`；模型 `deepseek-flash`（1M 上下文、支持图像、价格更低）与 `deepseek-v4-pro`（1M 上下文、不支持图像）；思考模式默认开启、默认 effort=high；思考模式下 `temperature/presence_penalty/frequency_penalty` 不生效（设置了也不报错）；**请求携带 `tools` 时，历史 assistant 消息必须回传 `reasoning_content`，否则返回 400**。来源：<https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/>、<https://api-docs.deepseek.com/zh-cn/quick_start/pricing/>
 

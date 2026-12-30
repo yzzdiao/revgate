@@ -10,6 +10,11 @@
   4. test()：换成一个轻量探测请求（比如拉会话列表或 /me），不要用聊天接口做心跳，费额度
   5. 在 config.yaml 的 plugins 里加上它的模块路径（例如 "my_adapters.my_site"）
 
+如果目标站点是「一个对话一个 chat_session_id + 每轮带 parent_message_id」的有状态网页会话，
+不要自己每轮新建对话：复用 revgate_adapters.session.ConversationStore（plan_turn / commit）来判定
+能否沿用旧远端会话，完整写法参考同目录的 deepseek_web.py 与 docs/adapter-guide.md「会话型适配器」一节。
+（适配器实例会随渠道缓存长期存活，所以会话记录挂在适配器 self 上是有效的。）
+
 也可以直接放在 revgate-adapters 包里，但建议单独建包，避免和上游同步时冲突。
 """
 from __future__ import annotations
@@ -35,6 +40,10 @@ class WebSessionAdapter(Adapter):
         "headers": {},
         "timeout": 180,
     }
+
+    @classmethod
+    def function_call_supported(cls) -> bool:
+        return False  # 模板只透传文本；站点支持 tools 时在子类里覆写为 True
 
     def _url(self) -> str:
         base = str(self.config.get("base_url", "")).rstrip("/")

@@ -1,12 +1,16 @@
 [project]
 name = "revgate-adapters"
-version = "0.3.0"
+version = "0.4.0"
 description = "RevGate 内置适配器：OpenAI 兼容直通、本地回显、网页会话型模板"
 requires-python = ">=3.11"
 dependencies = [
     "revgate-core",
     "httpx>=0.27",
 ]
+
+[project.optional-dependencies]
+# deepseek-web（DeepSeek 网页版逆向渠道）解 PoW 需要 wasmtime 加载 DeepSeek 前端的 sha3_wasm_bg.wasm
+deepseek-web = ["wasmtime>=30"]
 
 [tool.uv.sources]
 revgate-core = { workspace = true }

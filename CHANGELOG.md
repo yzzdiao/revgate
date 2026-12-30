@@ -1,5 +1,40 @@
 # 变更日志
 
+## v0.4.0 — 2026-12-30
+
+纠偏版本：按 `docs/free-one-api-study.md` 的对照结论，把重心拉回「逆向适配器平台」内核，补齐 4 个骨架 + 1 个真实网页渠道。用户定位：**反代 DeepSeek —— 网页版逆向为主（B）、官方 API 为辅（A）**。
+
+### 新增
+- **`deepseek-web` 适配器（B 通道）**（`revgate_adapters/deepseek_web.py`）：
+  - 协议：`/api/v0/chat_session/create` → `/api/v0/chat/create_pow_challenge` → `/api/v0/chat/completion` SSE（`ready`/`update`/`close`）；
+  - PoW：`DeepSeekPowSolver` 用 `wasmtime` 执行自备的 `sha3_wasm_bg.wasm::wasm_solve`（`asyncio.to_thread` + 锁），生成 base64 `x-ds-pow-response`；已用公开样例挑战验证得 `86022`；
+  - SSE 解析：`process_update` 状态机处理 fragment 快照（THINK→reasoning、RESPONSE→content、SEARCH/SEARCH_REF→`\n[search] ...\n` 记入 reasoning）、`response/fragments` 追加、`response/fragments/-1/content` 增量、`accumulated_token_usage`→usage；
+  - 模型名 = 开关组合：`web-deepseek`、`web-deepseek-think`、`web-deepseek-search`、`web-deepseek-search-think`、`web-deepseek-pro`（expert 强制 search=false）；请求 extra 里的 `thinking`/`search`/`web_search` 可覆盖；`model_presets` 可自定义；
+  - 多轮：基于 `ConversationStore` 复用网页会话（只发增量 + `parent_message_id`），续用失败自动丢弃记录降级新建；
+  - 能力：`function_call_supported=False`（带 tools 的请求自动路由到官方 API 渠道），`test()` 用 `chat_session/create` 探活；
+  - 可选依赖：`revgate-adapters[deepseek-web]` → `wasmtime>=30`。
+- **适配器能力声明**（`revgate-core/adapter.py`）：`function_call_supported` / `stream_mode_supported` / `multi_round_supported` / `supported_path` / `config_comment`；`adapter_info()`、`list_adapters()` 输出 `capabilities` 与 `config_comment`；`mock-echo`、`web-session`、`deepseek-web` 声明不支持 function call。
+- **能力硬过滤**（`GatewayService.chat_stream`）：带 `tools`/`functions` 的请求只保留 `function_call_supported=True` 的候选渠道；全被过滤时 503 `no_channel` 并提示需要 function call 支持。
+- **`channel.model_mapping`**（迁移 `0002_channel_model_mapping`）：客户端模型名→上游模型名；映射键计入渠道可接模型与 `/v1/models`；选中渠道后 `dataclasses.replace(req, model=上游名)`；日志仍记客户端原始模型名。管理 API（create/patch）与管理台支持编辑。
+- **调度策略 `gateway.balance_strategy`**（默认 `balanced`）：`balanced` = 同优先级内按 `last_used + 5×inflight` 升序（借鉴 free-one-api 打分思路，精确时间戳 + 稳定 tie-break）；`priority` = 既有平滑加权轮询；`priority` 仍是跨层第一排序键；环境变量 `REVGATE_BALANCE_STRATEGY`。
+- **会话型适配器骨架**（`revgate_adapters/session.py`）：`ConversationStore`（LRU，`max_cached_sessions` 默认 8）、`plan_turn`（首条 user 指纹 + 上轮 assistant 回放一致判定复用）、`commit`、`flatten_messages`、`conversation_fingerprint`。
+- **适配器实例缓存**：`GatewayService.get_adapter(channel)` 按 `(type, config)` 缓存实例，配置变更自动重建；`reset_adapters()`；管理台重载适配器后自动清空。会话型适配器状态跨请求存活。
+- **管理 API**：`GET /admin/api/adapters/{type}` 返回配置模板/说明/能力；`/adapters`、`/channels` 输出新增字段。
+- **文档**：新增 [docs/deepseek-web.md](docs/deepseek-web.md)（B 通道部署：wasmtime、`sha3_wasm_bg.wasm` 与 `userToken` 获取、模型预设表、B 主 A 辅统一模型名配置、会话机制、协议要点、限制、排错 FAQ、OrcaTerm AI 自然语言部署段）；`docs/adapter-guide.md` 增加能力声明与会话型适配器写法；`docs/architecture.md` 第 8 节；README 定位改写。
+
+### 变更
+- `GatewayConfig.balance_strategy` 默认 `balanced`（原先只有权重轮询，等价于 `strategy="priority"`；需要旧行为时显式配置）。
+- `Channel` ORM 增加 `model_mapping`；版本号统一 `0.4.0`。
+
+### 测试
+- 测试数 56 → 70：新增 `tests/test_v04.py`（14 个）：能力清单与详情接口、model_mapping 改写/别名模型列表/日志记原名、带 tools 跳过不支持 function call 的渠道并回落到支持渠道、balanced 严格交替与 inflight 惩罚、priority 权重回归、ConversationStore 复用/篡改/换话题判定、flatten 处理 content 数组、deepseek-web 流式 reasoning/content/usage/parent 传递/会话复用/开关切换/pow 头内容/换话题新会话、401 报错、test() 探活、process_update 快照与 BATCH tokens、注册能力。
+- 真实 wasm 求解器单独验证：`DeepSeekPowSolver` 对样例挑战输出 `answer=86022`（wasm 来自社区参考仓库，未入仓）。
+
+### 已知限制
+- `deepseek-web` 端到端真实账号调用**未验证**（协议按 2026-09 社区验证的公开行为规格 + MockTransport 单测；PoW 求解器已用真实 wasm 验证）；`x-client-version` 等头随站点变化，可配 `client_version`/`client_headers`。
+- 网页版不支持 function calling（能力声明 false，带 tools 自动走官方渠道）；未做文件/图片上传（`ref_file_ids` 空）。
+- 会话记录与在途计数均在单进程内存；多 worker 各自独立。
+
 ## v0.3.0 — 2026-12-30
 
 面向「主要用途：反代 DeepSeek 官方 API」的一次能力补齐（含 Claude Code 这类带 `tools` 的 Anthropic 客户端直连）。

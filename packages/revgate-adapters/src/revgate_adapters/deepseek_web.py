@@ -1,0 +1,528 @@
+"""DeepSeek 网页版（chat.deepseek.com）逆向适配器 —— RevGate 的「B 通道」。
+
+协议要点（2026-09 由社区逆向验证；RevGate 按行为规格 clean-room 重写，未拷贝任何上游代码）：
+
+1. 鉴权：``Authorization: Bearer <userToken>``，userToken 来自浏览器 localStorage（JSON 的 value 字段）。
+   另需 ``x-client-platform: web / x-client-version / x-client-locale / x-client-bundle-id`` 几个头。
+2. 建会话：``POST /api/v0/chat_session/create`` ``{}`` → ``data.biz_data.chat_session.id``。
+3. 领 PoW 挑战：``POST /api/v0/chat/create_pow_challenge`` ``{"target_path": "/api/v0/chat/completion"}``
+   → ``data.biz_data.challenge = {algorithm, challenge, salt, signature, difficulty, expire_at}``。
+4. 解 PoW：算法 ``DeepSeekHashV1`` 是 DeepSeek 前端自带的 wasm（sha3_wasm_bg.wasm）里的 ``wasm_solve``。
+   本适配器用 wasmtime 加载**你自己下载的**该 wasm 在本地求解（不随包分发 DeepSeek 的二进制），
+   解出的 answer 与 challenge 其余字段拼成 JSON 再 base64，放到请求头 ``x-ds-pow-response``。
+5. 对话：``POST /api/v0/chat/completion``，体：
+   ``{chat_session_id, parent_message_id, model_type: "default"|"expert", prompt, ref_file_ids: [],
+      thinking_enabled, search_enabled, action: null, preempt: false}``
+   上行是 SSE：``event: ready`` 带 ``response_message_id``（下一轮作 parent_message_id）；
+   ``event: update`` 是 JSON-Patch 增量（``p``/``o``/``v``）：``response/fragments`` 里出现
+   type=THINK 的片段进 reasoning、type=RESPONSE 进 content，后续
+   ``p == "response/fragments/-1/content" && o == "APPEND"`` 的字符串增量归到当前通道；
+   ``accumulated_token_usage`` 给出本轮累计 token；``event: close`` 结束。
+6. 多轮会话：远端网页会话由 :class:`~revgate_adapters.session.ConversationStore` 复用，
+   命中判据见 session.py（首条 user 一致 + 客户端回放的上轮 assistant 与本地记录一致）。
+
+限制（如实标注）：
+- 不支持 OpenAI function calling（free-one-api 的 DS_WebAgent 靠注入提示词模拟，暂不实现）；
+  带 tools 的请求会被网关的能力过滤自动路由到官方 API 渠道（deepseek / openai-compat）。
+- 需要用户自备登录态 userToken 与 sha3_wasm_bg.wasm，且需要 ``pip install wasmtime``。
+- 会话记录只存在进程内存，多 worker 部署时各进程独立。
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import threading
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+from revgate_core.adapter import Adapter, AdapterError, ChatRequest, Delta, register_adapter
+
+from .session import ConversationStore, TurnPlan
+
+DEFAULT_BASE_URL = "https://chat.deepseek.com"
+COMPLETION_PATH = "/api/v0/chat/completion"
+CHALLENGE_PATH = "/api/v0/chat/create_pow_challenge"
+SESSION_CREATE_PATH = "/api/v0/chat_session/create"
+# 注意：这是浏览器 localStorage 里 userToken 的接口；部分版本路径可能变化，故允许 config 覆盖
+USER_INFO_PATH = "/api/v0/users/current"
+
+DEFAULT_CLIENT_HEADERS = {
+    "x-client-platform": "web",
+    "x-client-version": "2.2.0",
+    "x-client-locale": "zh_CN",
+    "x-client-bundle-id": "com.deepseek.chat",
+}
+DEFAULT_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+)
+
+# 对外模型名 → 网页端开关组合（deepseek-web 渠道默认暴露这 5 个模型名；可用 config.model_presets 覆盖）
+DEFAULT_MODEL_PRESETS: dict[str, dict[str, Any]] = {
+    "web-deepseek": {"model_type": "default", "thinking": False, "search": False},
+    "web-deepseek-think": {"model_type": "default", "thinking": True, "search": False},
+    "web-deepseek-search": {"model_type": "default", "thinking": False, "search": True},
+    "web-deepseek-search-think": {"model_type": "default", "thinking": True, "search": True},
+    "web-deepseek-pro": {"model_type": "expert", "thinking": True, "search": False},
+}
+
+
+# ---------------------------------------------------------------------------
+# PoW 求解（wasmtime 加载 DeepSeek 前端 wasm）
+# ---------------------------------------------------------------------------
+class DeepSeekPowSolver:
+    """用 wasmtime 跑 sha3_wasm_bg.wasm 的 ``wasm_solve``。
+
+    调用约定（wasm-bindgen 导出）：
+        retptr = __wbindgen_add_to_stack_pointer(-16)   # 16 字节返回槽：i32 status @+0, f64 answer @+8
+        ptr = __wbindgen_export_0(len, 1)               # malloc(size, align)
+        wasm_solve(retptr, challenge_ptr, challenge_len, prefix_ptr, prefix_len, difficulty:f64)
+    prefix = f"{salt}_{expire_at}_"；status!=0 表示找到解，answer 取整即 nonce。
+    """
+
+    def __init__(self, wasm_path: str):
+        self.wasm_path = wasm_path
+        self._lock = threading.Lock()
+        self._store = None
+        self._memory = None
+        self._solve = None
+        self._malloc = None
+        self._stack = None
+
+    def _ensure_loaded(self) -> None:
+        if self._store is not None:
+            return
+        try:
+            import wasmtime  # 延迟导入：只有 deepseek-web 渠道才需要
+        except ImportError as e:  # pragma: no cover - 取决于部署环境
+            raise AdapterError(
+                "deepseek-web 需要 wasmtime 才能解 PoW：请在部署环境执行 "
+                "`pip install wasmtime`（或 `uv pip install wasmtime`）后重试"
+            ) from e
+        import os
+
+        if not self.wasm_path or not os.path.exists(self.wasm_path):
+            raise AdapterError(
+                f"deepseek-web 找不到 PoW wasm 文件: {self.wasm_path!r}。"
+                "请在渠道配置 pow_wasm 里填写 sha3_wasm_bg.wasm 的绝对路径（获取方式见 docs/deepseek-web.md）"
+            )
+        store = wasmtime.Store()
+        module = wasmtime.Module.from_file(store.engine, self.wasm_path)
+        instance = wasmtime.Instance(store, module, [])
+        exports = instance.exports(store)
+        self._store = store
+        self._memory = exports["memory"]
+        self._solve = exports["wasm_solve"]
+        self._malloc = exports["__wbindgen_export_0"]
+        self._stack = exports["__wbindgen_add_to_stack_pointer"]
+
+    def _write_str(self, text: str) -> tuple[int, int]:
+        import wasmtime  # noqa: F401
+
+        data = text.encode("utf-8")
+        ptr = self._malloc(self._store, len(data), 1)
+        self._memory.write(self._store, data, ptr)
+        return ptr, len(data)
+
+    def solve(self, challenge: dict[str, Any]) -> int:
+        """解 DeepSeekHashV1 挑战，返回 nonce（int）。"""
+        import struct
+
+        with self._lock:
+            self._ensure_loaded()
+            prefix = f"{challenge['salt']}_{challenge['expire_at']}_"
+            ret = self._stack(self._store, -16)
+            try:
+                cp, cl = self._write_str(str(challenge["challenge"]))
+                pp, pl = self._write_str(prefix)
+                self._solve(self._store, ret, cp, cl, pp, pl, float(challenge["difficulty"]))
+                raw = bytes(self._memory.read(self._store, ret, ret + 16))
+            finally:
+                self._stack(self._store, 16)
+            status = struct.unpack("<i", raw[:4])[0]
+            answer = struct.unpack("<d", raw[8:16])[0]
+        if status == 0:
+            raise AdapterError("DeepSeekHashV1: wasm 在 difficulty 范围内没有找到解")
+        return int(answer)
+
+    def make_header(self, challenge: dict[str, Any], answer: int, target_path: str) -> str:
+        payload = {
+            "algorithm": challenge.get("algorithm") or "DeepSeekHashV1",
+            "challenge": challenge["challenge"],
+            "salt": challenge["salt"],
+            "answer": answer,
+            "signature": challenge["signature"],
+            "target_path": target_path,
+        }
+        return base64.b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
+
+
+# ---------------------------------------------------------------------------
+# SSE 增量状态机
+# ---------------------------------------------------------------------------
+@dataclass
+class _StreamState:
+    response_message_id: Any = None
+    current: str = "reasoning"  # "reasoning" | "output"
+    content_parts: list[str] = field(default_factory=list)
+    reasoning_parts: list[str] = field(default_factory=list)
+    tokens: int = 0
+
+    def emit(self, channel: str, text: str) -> Delta | None:
+        if not text:
+            return None
+        if channel == "reasoning":
+            self.reasoning_parts.append(text)
+            return Delta(reasoning=text)
+        self.content_parts.append(text)
+        return Delta(content=text)
+
+
+def _fragment_delta(frag: dict[str, Any], st: _StreamState) -> Delta | None:
+    ftype = str(frag.get("type") or "")
+    content = frag.get("content")
+    content = content if isinstance(content, str) else ""
+    if ftype == "THINK":
+        st.current = "reasoning"
+        return st.emit("reasoning", content)
+    if ftype == "RESPONSE":
+        st.current = "output"
+        return st.emit("output", content)
+    if ftype in ("SEARCH", "SEARCH_REF"):
+        st.current = "reasoning"
+        note = f"\n[search] {content}\n" if content else "\n[search]\n"
+        return st.emit("reasoning", note)
+    return None
+
+
+def process_update(data: dict[str, Any], st: _StreamState) -> list[Delta]:
+    """把一条 upstream ``update`` 事件转成 0..n 个 Delta（同时更新状态机）。"""
+    out: list[Delta] = []
+    v = data.get("v")
+    p = data.get("p")
+    o = data.get("o")
+
+    # 形态 1：v.response 的整包快照
+    if isinstance(v, dict) and isinstance(v.get("response"), dict):
+        resp = v["response"]
+        if resp.get("message_id") is not None and st.response_message_id is None:
+            st.response_message_id = resp.get("message_id")
+        for frag in resp.get("fragments") or []:
+            if isinstance(frag, dict):
+                d = _fragment_delta(frag, st)
+                if d is not None:
+                    out.append(d)
+        usage = resp.get("accumulated_token_usage")
+        if isinstance(usage, (int, float)):
+            st.tokens = int(usage)
+        return out
+
+    # 形态 2：fragments 数组追加（新片段到位）
+    if p == "response/fragments" and o == "APPEND" and isinstance(v, list):
+        for frag in v:
+            if isinstance(frag, dict):
+                d = _fragment_delta(frag, st)
+                if d is not None:
+                    out.append(d)
+        return out
+
+    # 形态 3：当前片段正文追加
+    if isinstance(v, str):
+        if p == "response/fragments/-1/content" and o in ("APPEND", "SET"):
+            d = st.emit(st.current, v)
+            if d is not None:
+                out.append(d)
+            return out
+        if p is None and o in ("APPEND", None):
+            d = st.emit(st.current, v)
+            if d is not None:
+                out.append(d)
+            return out
+
+    # 形态 4：token 用量 / 批量补丁
+    if p == "accumulated_token_usage" and isinstance(v, (int, float)):
+        st.tokens = int(v)
+    elif p == "response" and o == "BATCH" and isinstance(v, list):
+        for patch in v:
+            if isinstance(patch, dict) and patch.get("p") == "accumulated_token_usage" and isinstance(patch.get("v"), (int, float)):
+                st.tokens = int(patch["v"])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 适配器
+# ---------------------------------------------------------------------------
+@register_adapter
+class DeepSeekWebAdapter(Adapter):
+    """DeepSeek 网页版逆向适配器：userToken + PoW + SSE 增量 + 多轮会话复用。
+
+    需要配置：``user_token``（浏览器 localStorage.userToken 的 value）、``pow_wasm``（sha3_wasm_bg.wasm 路径）；
+    可选：``base_url``、``models``、``model_presets``、``max_cached_sessions``、``timeout``、``cookie``。
+    不支持 function calling —— 带 tools 的请求会被网关自动路由到支持 function call 的官方 API 渠道。
+    """
+
+    type_name = "deepseek-web"
+    description = "DeepSeek 网页版（chat.deepseek.com）逆向：userToken + PoW + SSE JSON-Patch 增量，多轮会话复用"
+    config_template = {
+        "user_token": "浏览器 localStorage.userToken 里的 value（不是整段 JSON）",
+        "pow_wasm": "/opt/revgate/sha3_wasm_bg.wasm（从 chat.deepseek.com 前端下载，见 docs/deepseek-web.md）",
+        "base_url": DEFAULT_BASE_URL,
+        "models": list(DEFAULT_MODEL_PRESETS),
+        "max_cached_sessions": 8,
+        "timeout": 300,
+        "cookie": "",
+    }
+
+    @classmethod
+    def function_call_supported(cls) -> bool:
+        return False
+
+    @classmethod
+    def multi_round_supported(cls) -> bool:
+        return True
+
+    def __init__(self, config: dict[str, Any]):
+        super().__init__(config)
+        self.store = ConversationStore(int(config.get("max_cached_sessions", 8) or 8))
+        self._pow: DeepSeekPowSolver | None = None
+
+    # ---- 配置辅助 ----
+    def _base_url(self) -> str:
+        return str(self.config.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
+
+    def _presets(self) -> dict[str, dict[str, Any]]:
+        presets = {k: dict(v) for k, v in DEFAULT_MODEL_PRESETS.items()}
+        custom = self.config.get("model_presets")
+        if isinstance(custom, dict):
+            for k, v in custom.items():
+                if isinstance(v, dict):
+                    presets[str(k)] = dict(v)
+        return presets
+
+    def supported_models(self) -> list[str]:
+        models = self.config.get("models")
+        if isinstance(models, list) and models:
+            return [str(m) for m in models]
+        return list(self._presets().keys())
+
+    def _resolve_switches(self, model: str, extra: dict[str, Any]) -> dict[str, Any]:
+        presets = self._presets()
+        if model in presets:
+            sw = dict(presets[model])
+        else:
+            low = model.lower()
+            sw = {
+                "model_type": "expert" if ("pro" in low or "expert" in low) else "default",
+                "thinking": any(k in low for k in ("think", "reason", "pro", "expert")),
+                "search": "search" in low,
+            }
+        # 请求里显式传的开关优先（thinking/search/web_search）
+        for req_key, sw_key in (("thinking", "thinking"), ("search", "search"), ("web_search", "search")):
+            if isinstance(extra.get(req_key), bool):
+                sw[sw_key] = extra[req_key]
+        if sw.get("model_type") == "expert":
+            sw["search"] = False  # 网页端 expert 模式不开放联网搜索
+        return sw
+
+    def _headers(
+        self,
+        *,
+        stream: bool = False,
+        pow_header: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, str]:
+        token = str(self.config.get("user_token") or self.config.get("token") or "").strip()
+        base = self._base_url()
+        headers: dict[str, str] = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream, application/json" if stream else "application/json",
+            "User-Agent": str(self.config.get("user_agent") or DEFAULT_UA),
+            "Origin": base,
+            "Referer": f"{base}/a/chat/s/{session_id}" if session_id else f"{base}/",
+        }
+        client_headers = dict(DEFAULT_CLIENT_HEADERS)
+        if isinstance(self.config.get("client_headers"), dict):
+            client_headers.update({str(k): str(v) for k, v in self.config["client_headers"].items()})
+        if self.config.get("client_version"):
+            client_headers["x-client-version"] = str(self.config["client_version"])
+        headers.update(client_headers)
+        if self.config.get("cookie"):
+            headers["Cookie"] = str(self.config["cookie"])
+        if pow_header:
+            headers["x-ds-pow-response"] = pow_header
+        return headers
+
+    def _client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            timeout=float(self.config.get("timeout", 300)),
+            transport=self.config.get("_transport"),  # 仅测试注入 httpx.MockTransport
+        )
+
+    def _pow_solver(self) -> DeepSeekPowSolver:
+        if self._pow is None:
+            self._pow = DeepSeekPowSolver(str(self.config.get("pow_wasm") or ""))
+        return self._pow
+
+    # ---- 上游接口 ----
+    @staticmethod
+    def _unwrap(resp: httpx.Response, what: str) -> dict[str, Any]:
+        try:
+            body = resp.json()
+        except ValueError as e:
+            raise AdapterError(f"deepseek-web {what}: 非 JSON 响应 HTTP {resp.status_code}: {resp.text[:200]}") from e
+        if resp.status_code >= 400:
+            msg = body.get("msg") or body.get("message") or str(body)[:200]
+            raise AdapterError(f"deepseek-web {what}: HTTP {resp.status_code} {msg}")
+        if isinstance(body, dict) and body.get("code") not in (0, None):
+            raise AdapterError(f"deepseek-web {what}: code={body.get('code')} msg={body.get('msg')}")
+        return body
+
+    async def _create_session(self, client: httpx.AsyncClient) -> str:
+        r = await client.post(f"{self._base_url()}{SESSION_CREATE_PATH}", json={}, headers=self._headers())
+        body = self._unwrap(r, "create_session")
+        try:
+            sid = body["data"]["biz_data"]["chat_session"]["id"]
+        except (KeyError, TypeError) as e:
+            raise AdapterError(f"deepseek-web create_session: 响应缺 chat_session.id: {str(body)[:200]}") from e
+        return str(sid)
+
+    async def _pow_header(self, client: httpx.AsyncClient, target_path: str) -> str:
+        r = await client.post(
+            f"{self._base_url()}{CHALLENGE_PATH}",
+            json={"target_path": target_path},
+            headers=self._headers(),
+        )
+        body = self._unwrap(r, "create_pow_challenge")
+        try:
+            challenge = body["data"]["biz_data"]["challenge"]
+        except (KeyError, TypeError) as e:
+            raise AdapterError(f"deepseek-web create_pow_challenge: 响应缺 challenge: {str(body)[:200]}") from e
+
+        injected = self.config.get("_pow_solver")  # 测试注入：callable(challenge)->int
+        if callable(injected):
+            answer = int(injected(challenge))
+            return self._pow_solver().make_header(challenge, answer, target_path)
+        # wasm 求解是同步 CPU 计算（约几十~几百毫秒），放到线程里避免阻塞事件循环
+        answer = await asyncio.to_thread(self._pow_solver().solve, challenge)
+        return self._pow_solver().make_header(challenge, answer, target_path)
+
+    # ---- 心跳 ----
+    async def test(self) -> tuple[bool, str]:
+        try:
+            async with self._client() as client:
+                r = await client.post(f"{self._base_url()}{SESSION_CREATE_PATH}", json={}, headers=self._headers())
+            if r.status_code == 401:
+                return False, "HTTP 401: userToken 无效或已过期，请重新登录 chat.deepseek.com 复制 localStorage.userToken"
+            try:
+                body = r.json()
+            except ValueError:
+                body = {}
+            if r.status_code < 400 and (not isinstance(body, dict) or body.get("code") in (0, None)):
+                return True, "ok"
+            msg = body.get("msg") if isinstance(body, dict) else ""
+            return False, f"HTTP {r.status_code}: {msg or r.text[:200]}"
+        except Exception as e:  # noqa: BLE001
+            return False, f"{e.__class__.__name__}: {e}"
+
+    # ---- 对话 ----
+    async def chat(self, req: ChatRequest) -> AsyncIterator[Delta]:
+        if not (self.config.get("user_token") or self.config.get("token")):
+            raise AdapterError("deepseek-web 未配置 user_token")
+        plan: TurnPlan = self.store.plan_turn(req.messages)
+        switches = self._resolve_switches(req.model, req.extra or {})
+        st = _StreamState()
+
+        async with self._client() as client:
+            try:
+                if plan.reuse and plan.record.remote_session_id:
+                    session_id = plan.record.remote_session_id
+                    parent_message_id = plan.record.parent_message_id
+                else:
+                    session_id = await self._create_session(client)
+                    parent_message_id = None
+
+                pow_header = await self._pow_header(client, COMPLETION_PATH)
+                payload = {
+                    "chat_session_id": session_id,
+                    "parent_message_id": parent_message_id,
+                    "model_type": switches.get("model_type", "default"),
+                    "prompt": plan.prompt,
+                    "ref_file_ids": [],
+                    "thinking_enabled": bool(switches.get("thinking")),
+                    "search_enabled": bool(switches.get("search")),
+                    "action": None,
+                    "preempt": False,
+                }
+                headers = self._headers(stream=True, pow_header=pow_header, session_id=session_id)
+                async with client.stream(
+                    "POST", f"{self._base_url()}{COMPLETION_PATH}", json=payload, headers=headers
+                ) as resp:
+                    if resp.status_code >= 400:
+                        raw = (await resp.aread()).decode("utf-8", "replace")
+                        if resp.status_code == 401:
+                            raise AdapterError("deepseek-web: HTTP 401 userToken 无效或已过期")
+                        raise AdapterError(f"deepseek-web completion: HTTP {resp.status_code} {raw[:300]}")
+
+                    event_name: str | None = None
+                    data_lines: list[str] = []
+                    async for line in resp.aiter_lines():
+                        if line == "":
+                            # 一个 SSE 事件结束
+                            if data_lines:
+                                raw = "\n".join(data_lines)
+                                data_lines = []
+                                ev, ev_name = raw, event_name
+                                event_name = None
+                                deltas = self._handle_event(ev, ev_name, st)
+                                for d in deltas:
+                                    yield d
+                            event_name = None
+                            continue
+                        if line.startswith("event:"):
+                            event_name = line[6:].strip()
+                        elif line.startswith("data:"):
+                            data_lines.append(line[5:].lstrip())
+                    if data_lines:  # 流结束时最后一块没带空行
+                        for d in self._handle_event("\n".join(data_lines), event_name, st):
+                            yield d
+            except Exception:
+                # 续用的远端会话可能已被网页端清理/过期：丢掉记录，下次请求自动新建
+                if plan.reuse:
+                    self.store.drop(plan.record.fingerprint)
+                raise
+
+        assistant_text = "".join(st.content_parts)
+        self.store.commit(
+            plan,
+            remote_session_id=session_id,
+            parent_message_id=st.response_message_id if st.response_message_id is not None else parent_message_id,
+            assistant_text=assistant_text,
+        )
+        usage = None
+        if st.tokens > 0:
+            usage = {"prompt_tokens": 0, "completion_tokens": st.tokens, "total_tokens": st.tokens}
+        yield Delta(finish_reason="stop", usage=usage)
+
+    @staticmethod
+    def _handle_event(raw: str, event_name: str | None, st: _StreamState) -> list[Delta]:
+        text = raw.strip()
+        if not text or text == "[DONE]":
+            return []
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return []
+        if not isinstance(data, dict):
+            return []
+        if event_name == "ready":
+            if data.get("response_message_id") is not None:
+                st.response_message_id = data["response_message_id"]
+            return []
+        if event_name in ("title", "close"):
+            return []
+        return process_update(data, st)

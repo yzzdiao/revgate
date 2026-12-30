@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -38,6 +38,11 @@ class LoggingConfig(BaseModel):
 class GatewayConfig(BaseModel):
     # 首 token 超时（秒）：适配器超过该时间还没有吐出第一个 Delta 就判定失败并切换候选渠道；0 表示不限制
     first_token_timeout: float = 30.0
+    # 同优先级内的渠道选择策略：
+    #   balanced（默认）—— 最近使用时间 + 在途请求数惩罚（last_used + 5s×inflight 最小者优先），适合网页会话型渠道，自然错峰轮转
+    #   priority —— 平滑加权轮询（smooth WRR），按渠道 weight 分配流量，适合官方 API 多 Key 池
+    # 两种策略都先按 priority 分层（数字小优先），priority 不同的渠道不会混在一起调度
+    balance_strategy: Literal["balanced", "priority"] = "balanced"
     # Anthropic→OpenAI 翻译时，为带 tool_calls 的 assistant 历史消息补 reasoning_content 字段：
     # DeepSeek 在带 tools 时强制要求回传 reasoning_content，缺失会 400；若上游严格拒绝未知字段可设为 false
     inject_reasoning_content: bool = True
@@ -77,6 +82,8 @@ def _apply_env_overrides(cfg: AppConfig) -> AppConfig:
         cfg.admin.token = v
     if v := os.environ.get("REVGATE_DATABASE_URL"):
         cfg.database.url = v
+    if v := os.environ.get("REVGATE_BALANCE_STRATEGY"):
+        cfg.gateway.balance_strategy = v  # type: ignore[assignment]
     return cfg
 
 

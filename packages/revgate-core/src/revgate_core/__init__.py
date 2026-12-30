@@ -3,6 +3,7 @@ from .adapter import (
     AdapterError,
     ChatRequest,
     Delta,
+    adapter_info,
     get_adapter_class,
     list_adapters,
     load_plugins,
@@ -10,7 +11,14 @@ from .adapter import (
     register_adapter,
     reload_adapters,
 )
-from .balancer import Balancer
+from .balancer import (
+    Balancer,
+    channel_accepts_model,
+    channel_model_list,
+    channel_model_mapping,
+    channel_model_names,
+    resolve_upstream_model,
+)
 from .cache import TTLCache, make_cache_key
 from .config import AppConfig, CacheConfig, DatabaseConfig, GatewayConfig, ServerConfig, WatchdogConfig, load_config
 from .db import Database
@@ -53,6 +61,11 @@ __all__ = [
     "UpstreamError",
     "WatchdogConfig",
     "Watchdog",
+    "adapter_info",
+    "channel_accepts_model",
+    "channel_model_list",
+    "channel_model_mapping",
+    "channel_model_names",
     "get_adapter_class",
     "hash_key",
     "list_adapters",
@@ -64,5 +77,6 @@ __all__ = [
     "new_api_key",
     "register_adapter",
     "reload_adapters",
+    "resolve_upstream_model",
     "safe_equals",
 ]

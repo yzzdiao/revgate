@@ -16,6 +16,10 @@ class MockEchoAdapter(Adapter):
     def supported_models(self) -> list[str]:
         return list(self.config.get("models") or ["mock-gpt"])
 
+    @classmethod
+    def function_call_supported(cls) -> bool:
+        return False  # 只回显文本，不产出 tool_calls
+
     async def test(self) -> tuple[bool, str]:
         return True, "ok"
 

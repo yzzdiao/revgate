@@ -133,3 +133,61 @@ v0.1 用 `Base.metadata.create_all` 建表；v0.3 接 Alembic 迁移（届时 `D
 ### deepseek 适配器
 - 继承 `OpenAICompatAdapter`，只覆盖 `_base_url`（`https://api.deepseek.com` 自动补 `/v1`）、`supported_models`（默认 `deepseek-flash`/`deepseek-v4-pro`）、`_build_payload`（缺省注入 `thinking:{"type":"enabled"}` 与 `reasoning_effort:"high"`，请求显式值优先）。
 - 上游 4xx/5xx 由父类抛 `AdapterError("上游 HTTP <code>: <body 前 500 字>")`，便于看到 DeepSeek 的 400 原始错误（如 reasoning_content 缺失）。
+
+
+## 8. v0.4 新增链路细节（纠偏：回归「逆向适配器平台」内核）
+
+对照 free-one-api 学习结论（`docs/free-one-api-study.md`）补齐的 4 个骨架 + 1 个真实网页渠道。
+
+### 8.1 适配器能力声明（`revgate_core/adapter.py`）
+`Adapter` 新增可覆写的能力方法（类方法或普通方法均可，选渠道时通过适配器实例读取，支持按渠道配置变化）：
+
+| 方法 | 默认 | 作用 |
+|---|---|---|
+| `function_call_supported()` | `True` | 带 `tools`/`functions` 的请求只路由到声明 True 的渠道（**硬过滤**）。`mock-echo`、`web-session`、`deepseek-web` 为 False |
+| `stream_mode_supported()` | `True` | 适配器是否原生流式（False 时整包返回一个 Delta，网关照样按流式下发） |
+| `multi_round_supported()` | `True` | 是否支持多轮语义 |
+| `supported_path()` | `/v1/chat/completions` | 对外协议路径；网关内部统一成 ChatRequest |
+| `config_comment()` | 类 docstring 首段 | 管理台/详情接口展示的配置说明 |
+
+`list_adapters()` / `GET /admin/api/adapters` / `GET /admin/api/adapters/{type}` 输出 `capabilities{function_call,stream,multi_round,supported_path}` 与 `config_comment`。
+
+`GatewayService.chat_stream`：`needs_functions = bool(req.extra["tools"] or req.extra["functions"])` → `_channel_supports_request(channel, needs_functions)` 过滤候选；全部被过滤时 503 `no_channel`（带 tools 时错误信息注明需要 function call 支持）。
+
+### 8.2 `channel.model_mapping`（迁移 `0002_channel_model_mapping`）
+- 列：`channels.model_mapping TEXT DEFAULT '{}'`（JSON 对象：客户端模型名 → 上游模型名）。
+- 渠道可接的模型名 = `models` 列表 ∪ `model_mapping` 的**键**（`channel_accepts_model`）；`/v1/models` 汇总所有 enabled+healthy 渠道的并集（`channel_model_names`）。
+- 选中渠道后：`effective_model = model_mapping.get(req.model, req.model)`，用 `dataclasses.replace(req, model=...)` 生成新请求交给适配器（不改原 req，失败切换下一个渠道时各自按自己的映射改写）；**RequestLog.model 仍记客户端原始模型名**。
+
+### 8.3 调度策略：`gateway.balance_strategy: balanced | priority`（默认 `balanced`）
+- 第一排序键始终是 `priority` 分层（保持主备语义）。
+- 层内 `balanced`：`key = (last_used + 5 × inflight, channel.id)` 升序。
+  - `Balancer._last_used[channel_id]` 在每次开始尝试该渠道时 `mark_used()` 记为 `time.monotonic()`；从未使用 = 0；
+  - `inflight` 取 `GatewayService._inflight`（同一份并发计数，服务并发上限与打分共用）；
+  - 语义 = free-one-api 的 `lastUseTime − using_amount×5` 打分（越久未用 + 越闲分越高），差异是：用精确时间戳代替 5 秒量化桶、同分按 id 稳定排序（便于测试）。
+- 层内 `priority`：既有 Nginx 平滑加权轮询（按 `weight`）。
+- 效果：两个同优先级渠道时请求严格交替（A,B,A,B…）；主渠道 priority 更小时永远先试主渠道，失败再落到备用。
+
+### 8.4 适配器实例缓存（会话状态得以跨请求存活）
+- `GatewayService.get_adapter(channel)`：`self._adapters[channel_id] = (type, config_json, instance)`，type 或 config 变化自动重建；`build_adapter()` 仍是无缓存新建（watchdog / 管理台测试用）。
+- 热重载适配器后 `POST /admin/api/adapters/reload` 调 `service.reset_adapters()` 清缓存（旧类实例与会话状态一并释放）。
+- 影响：会话型适配器（`deepseek-web`）可以把 `ConversationStore` 挂在实例上；普通适配器共用实例也无状态风险（它们只读 `self.config`）。
+- 仍为单进程内存态：多 worker 各自独立。
+
+### 8.5 会话型适配器骨架（`revgate_adapters/session.py`）
+- `conversation_fingerprint(messages)`：首条 user 消息的 sha1；
+- `flatten_messages(messages)`：`System:/User:/Assistant:/Tool result:` 标签拼接（assistant 带 tool_calls 时附 JSON）；
+- `ConversationStore.plan_turn(messages)` → `TurnPlan(reuse, prompt, record, is_new_remote_session)`：
+  - `reuse=True` 条件：同指纹记录存在 + 有 `remote_session_id` + 末条是 user + **倒数第二条 assistant 正文 == 记录里的 `last_assistant`**；满足则 `prompt = 最后一条 user 文本`；
+  - 否则 `reuse=False`，`prompt = flatten_messages(messages)`，分配新记录（覆盖旧槽，放弃旧远端会话）。
+- `ConversationStore.commit(plan, remote_session_id=..., parent_message_id=..., assistant_text=...)`：一轮成功结束后写入记录并 LRU 更新（容量 `max_cached_sessions`，默认 8）。
+- 失败处理：续用路径抛异常时 `store.drop(fingerprint)`（下次自动新建）；新建路径失败不 commit。
+
+### 8.6 `deepseek-web` 适配器（B 通道）
+- 详见 `docs/deepseek-web.md`。要点：`/api/v0/chat_session/create` → `/api/v0/chat/create_pow_challenge` → wasmtime 跑 `sha3_wasm_bg.wasm::wasm_solve`（`asyncio.to_thread`，实例带锁）→ `/api/v0/chat/completion` SSE（`ready`/`update`/`close`；`process_update` 处理 fragment 快照、`response/fragments` 追加、`response/fragments/-1/content` 增量、`accumulated_token_usage`）。
+- 模型名 = 网页开关组合（`web-deepseek` / `-think` / `-search` / `-search-think` / `-pro`），请求 extra 里的 `thinking`/`search` 可覆盖。
+- 能力：`function_call_supported=False`（带 tools 的请求自动走官方 API 渠道），`multi_round_supported=True`。
+- `test()` 用 `chat_session/create` 探活。
+
+### 8.7 表结构变更（0002）
+- `channels` 新增 `model_mapping TEXT NOT NULL DEFAULT '{}'`（batch 模式加列，sqlite 兼容）。

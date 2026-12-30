@@ -110,11 +110,39 @@ class Adapter(ABC):
         return list(self.config.get("models") or [])
 
     def supports_model(self, model: str) -> bool:
+        """是否认这个模型名。默认严格成员判断；带兜底模型的适配器可覆盖为放行任意名。"""
         return model in self.supported_models()
 
     @classmethod
     def config_hint(cls) -> str:
         return " / ".join(f"{k}" for k in cls.config_template) or "无配置项"
+
+    @classmethod
+    def config_comment(cls) -> str:
+        """给管理台/文档展示的配置说明：默认取适配器类 docstring 的第一段。"""
+        doc = (cls.__doc__ or "").strip()
+        return doc.split("\n\n")[0].strip() if doc else ""
+
+    # ---- 能力声明（选渠道时硬过滤 + 管理台展示；可覆写为 classmethod 或普通方法）----
+    @classmethod
+    def function_call_supported(cls) -> bool:
+        """是否支持 OpenAI function/tool calling。带 tools 的请求只会路由到声明为 True 的渠道。"""
+        return True
+
+    @classmethod
+    def stream_mode_supported(cls) -> bool:
+        """是否原生支持流式增量。为 False 时适配器整包返回一个 Delta，由网关按流式逐块下发。"""
+        return True
+
+    @classmethod
+    def multi_round_supported(cls) -> bool:
+        """是否支持多轮对话（依赖会话状态的适配器在本类内部维护会话，对外仍是多轮语义）。"""
+        return True
+
+    @classmethod
+    def supported_path(cls) -> str:
+        """该适配器服务的对外协议路径；网关内部统一成 ChatRequest，恒为 /v1/chat/completions。"""
+        return "/v1/chat/completions"
 
     # ---- 能力接口 ----
     @abstractmethod
@@ -153,16 +181,25 @@ def get_adapter_class(type_name: str) -> type[Adapter]:
     return _REGISTRY[type_name]
 
 
+def adapter_info(cls: type[Adapter], name: str | None = None) -> dict[str, Any]:
+    """适配器元信息 + 能力声明（管理台与 /admin/api/adapters 共用）。"""
+    return {
+        "type": name or cls.type_name,
+        "description": cls.description,
+        "config_template": cls.config_template,
+        "config_hint": cls.config_hint(),
+        "config_comment": cls.config_comment(),
+        "capabilities": {
+            "function_call": bool(cls.function_call_supported()),
+            "stream": bool(cls.stream_mode_supported()),
+            "multi_round": bool(cls.multi_round_supported()),
+            "supported_path": cls.supported_path(),
+        },
+    }
+
+
 def list_adapters() -> list[dict[str, Any]]:
-    return [
-        {
-            "type": name,
-            "description": cls.description,
-            "config_template": cls.config_template,
-            "config_hint": cls.config_hint(),
-        }
-        for name, cls in sorted(_REGISTRY.items())
-    ]
+    return [adapter_info(cls, name) for name, cls in sorted(_REGISTRY.items())]
 
 
 def load_plugins(module_paths: list[str]) -> None:

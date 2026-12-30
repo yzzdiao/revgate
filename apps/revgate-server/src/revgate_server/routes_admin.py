@@ -11,6 +11,7 @@ from revgate_core import (
     ApiKey,
     Channel,
     RequestLog,
+    adapter_info,
     get_adapter_class,
     hash_key,
     list_adapters,
@@ -48,6 +49,7 @@ def channel_out(c: Channel) -> dict:
         "type": c.type,
         "config": json.loads(c.config or "{}"),
         "models": json.loads(c.models or "[]"),
+        "model_mapping": json.loads(c.model_mapping or "{}"),
         "enabled": c.enabled,
         "healthy": c.healthy,
         "priority": c.priority,
@@ -87,6 +89,16 @@ async def adapters() -> dict:
     return {"items": list_adapters()}
 
 
+@router.get("/adapters/{type_name}", dependencies=[Depends(require_admin)])
+async def adapter_detail(type_name: str) -> dict:
+    """单个适配器的详情：配置模板、配置说明（config_comment）、能力声明。"""
+    try:
+        cls = get_adapter_class(type_name)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    return adapter_info(cls, type_name)
+
+
 @router.post("/adapters/reload", dependencies=[Depends(require_admin)])
 async def adapters_reload(request: Request) -> dict:
     """热重载所有已注册适配器模块（含 config.plugins），不重启进程。"""
@@ -95,6 +107,8 @@ async def adapters_reload(request: Request) -> dict:
         types = reload_adapters(cfg.plugins)
     except RuntimeError as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
+    # 清掉渠道适配器实例缓存：下一个请求用重载后的新类新建实例（会话型适配器的内存会话也随之重置）
+    request.app.state.service.reset_adapters()
     return {"ok": True, "adapters": types}
 
 
@@ -131,6 +145,7 @@ async def create_channel(request: Request, body: ChannelCreate) -> dict:
             type=body.type,
             config=json.dumps(body.config, ensure_ascii=False),
             models=json.dumps(models, ensure_ascii=False),
+            model_mapping=json.dumps(body.model_mapping or {}, ensure_ascii=False),
             priority=body.priority,
             weight=body.weight,
             max_concurrency=body.max_concurrency,
@@ -156,6 +171,8 @@ async def update_channel(request: Request, channel_id: int, body: ChannelUpdate)
             ch.config = json.dumps(body.config, ensure_ascii=False)
         if body.models is not None:
             ch.models = json.dumps(body.models, ensure_ascii=False)
+        if body.model_mapping is not None:
+            ch.model_mapping = json.dumps(body.model_mapping, ensure_ascii=False)
         if body.priority is not None:
             ch.priority = body.priority
         if body.weight is not None:

@@ -1,21 +1,27 @@
 # RevGate
 
-自研的 LLM 网关（OpenAI + Anthropic 双协议入口 + 可插拔适配器，原生适配反代 DeepSeek）：把多个上游（OpenAI 兼容服务、网页会话型逆向接口……）统一成标准 `/v1/chat/completions` 与 `/v1/messages`，自带渠道管理、API Key 配额与限速、响应缓存、失败切换、心跳巡检、用量统计和管理台。
+自研的 LLM 逆向网关（对标 free-one-api 的「逆向库适配器平台」内核 + OpenAI/Anthropic 双协议入口 + 可插拔适配器，原生适配反代 DeepSeek 网页版与官方 API）：把多个上游（DeepSeek 网页版逆向、DeepSeek 官方 API、任意 OpenAI 兼容服务……）统一成标准 `/v1/chat/completions` 与 `/v1/messages`，自带渠道管理（含模型映射）、适配器能力声明与过滤、会话复用、失败切换、心跳巡检、配额/限速、缓存、用量统计和管理台。
 
 - 定位上对标 [RockChinQ/free-one-api](https://github.com/RockChinQ/free-one-api)，但是 **clean-room 重写**，不复制其任何代码：free-one-api 是 AGPL-3.0（对外提供服务即触发传染），本项目用 MIT，方便你长期迭代、闭源、商用。
 - 技术栈：Python 3.12 + FastAPI + SQLAlchemy 2（async）+ Alembic + uv workspace + pytest。
-- 当前版本 **v0.3.0**，56 个测试全绿，已用真实进程冒烟验证过 OpenAI / Anthropic 双协议的流式与非流式链路。
-- **主要用途：反代 DeepSeek 官方 API**（`deepseek` 适配器 + Claude Code 经 `/v1/messages` 直连带 tools/thinking，部署步骤见 [docs/deepseek.md](docs/deepseek.md)）。
+- 当前版本 **v0.4.0**，70 个测试全绿。
+- **主要用途：反代 DeepSeek —— 网页版逆向为主（B）、官方 API 为辅（A）**：
+  - B：`deepseek-web` 适配器（`userToken` + 本地 wasm 解 PoW + SSE JSON-Patch 增量 + 多轮会话复用，支持深度思考/联网搜索/专家模式组合），部署见 [docs/deepseek-web.md](docs/deepseek-web.md)；
+  - A：`deepseek` 适配器（官方 API，带 tools/thinking，Claude Code 经 `/v1/messages` 直连），部署见 [docs/deepseek.md](docs/deepseek.md)；
+  - 两个渠道用同一客户端模型名 + 不同 priority 即构成「B 主 A 辅」自动兜底：纯对话先走网页版，失败同请求切换到官方 API；带 `tools` 的请求凭**能力过滤**自动跳过网页版直达官方 API。
 
 ## 和 free-one-api 的差异
 
-| 能力 | free-one-api | RevGate v0.2 |
+| 能力 | free-one-api | RevGate v0.4 |
 |---|---|---|
 | 许可证 | AGPL-3.0 | **MIT**（可闭源商用） |
 | Web 框架 | Quart | FastAPI |
 | 适配器扩展 | 直接改源码 | `@register_adapter` + `plugins:` dotted path；**支持热重载，不重启进程** |
 | 失败切换 | 只有心跳自动禁用 | **热路径失败自动切下一候选** + **首 token 超时切换** + 心跳巡检，三保险 |
-| 负载均衡 | 有 | 优先级分层 + **同层平滑加权轮询（weight）** |
+| 负载均衡 | 硬过滤 + `lastUseTime − 在途×5s` 打分 | 优先级分层 + **层内 `balanced`（最近使用 + 在途惩罚，默认）或 `priority`（平滑加权轮询）二选一** |
+| 模型名映射 | `channel.model_mapping` | **`channel.model_mapping`**：客户端名→上游名，映射键也计入渠道可接模型与 `/v1/models` |
+| 适配器合同 | 能力声明 4 bool + `config_comment` + `supports_model` 可覆盖 | **同等能力声明**（`function_call_supported/stream_mode_supported/multi_round_supported/supported_path` + `config_comment`）；带 tools 的请求按能力硬过滤 |
+| 会话型适配器 | 会话索引/续写判定在适配器内部 | **`ConversationStore` 公共骨架** + `deepseek-web` 真实实现（首条 user 指纹 + 上轮 assistant 回放一致才续用远端会话，否则全量历史拼 prompt 新建） |
 | 渠道并发保护 | 无 | **max_concurrency**，忙时自动跳过该候选 |
 | 协议 | OpenAI SSE | OpenAI `/v1/chat/completions` + **Anthropic `/v1/messages`**（流式/非流式，含 tools / thinking 双向映射） |
 | 额度与限速 | 无 | Key 级 **tokens 配额** + **RPM 滑动窗口限速**，超限 429 |
@@ -37,8 +43,11 @@
 │        ├─ 2) 配额/RPM 检查（超限 → 429；注意在查缓存之前）                    │
 │        ├─ 3) 缓存查找（model+messages+采样参数 → hash；命中直接重放）         │
 │        └─ 4) GatewayService.chat_stream()                                  │
-│                 │ Balancer.candidates(model)  priority 分层 + 权重轮询       │
+│                 │ 能力过滤：带 tools 只留 function_call_supported=true 的渠道  │
+│                 │ Balancer.candidates(model)  priority 分层                 │
+│                 │   层内 balanced（last_used+5s×inflight 升序，默认）或 priority（WRR）│
 │                 │ 跳过 max_concurrency 已满的候选                           │
+│                 │ model_mapping 改写 req.model → 取渠道缓存的适配器实例         │
 │                 │ 逐个尝试 Adapter.chat(req) → Delta ...                    │
 │                 │   首个 Delta 前失败 / 首 token 超时 → 换下一个候选         │
 │                 │   首个 Delta 后失败 → 无法无感切换，终止并记 error         │
@@ -61,20 +70,22 @@ revgate/
 ├── packages/
 │   ├── revgate-core/              # 领域核心，无 HTTP 框架依赖
 │   │   └── src/revgate_core/
-│   │       ├── config.py          # AppConfig（含 gateway/cache）+ 环境变量覆盖
-│   │       ├── adapter.py         # Adapter 协议、ChatRequest/Delta、注册表、插件加载、热重载
-│   │       ├── models.py          # ORM：Channel / ApiKey / RequestLog
+│   │       ├── config.py          # AppConfig（含 gateway.balance_strategy/cache）+ 环境变量覆盖
+│   │       ├── adapter.py         # Adapter 协议（含能力声明）、ChatRequest/Delta、注册表、插件加载、热重载
+│   │       ├── models.py          # ORM：Channel（含 model_mapping）/ ApiKey / RequestLog
 │   │       ├── db.py              # async engine + Alembic upgrade head
-│   │       ├── balancer.py        # priority 分层 + 平滑加权轮询
+│   │       ├── balancer.py        # 模型映射工具 + priority 分层 + balanced / 平滑加权轮询
 │   │       ├── cache.py           # TTLCache + 请求指纹 make_cache_key
-│   │       ├── service.py         # 鉴权/限额/转发/失败切换/首token超时/并发上限/日志
+│   │       ├── service.py         # 鉴权/限额/适配器实例缓存/能力过滤/model_mapping/转发/失败切换/日志
 │   │       ├── watchdog.py        # 心跳巡检
 │   │       ├── security.py
-│   │       └── migrations/        # Alembic env.py + versions/0001_baseline.py
+│   │       └── migrations/        # Alembic env.py + versions/{0001_baseline,0002_channel_model_mapping}.py
 │   └── revgate-adapters/          # 内置适配器
 │       └── src/revgate_adapters/
 │           ├── openai_compat.py   # 正规渠道：任意 OpenAI 兼容上游直通
-│           ├── deepseek.py        # DeepSeek 官方专用（默认 base_url/models/thinking/reasoning_effort）
+│           ├── deepseek.py        # DeepSeek 官方专用 API（A 通道；默认 base_url/models/thinking/reasoning_effort）
+│           ├── deepseek_web.py    # DeepSeek 网页版逆向（B 通道；wasm PoW + SSE 增量 + 会话复用）
+│           ├── session.py         # 会话型适配器公共骨架：ConversationStore / plan_turn / commit
 │           ├── web_session.py     # 网页会话型逆向适配器「模板」
 │           └── mock_echo.py       # 本地回显，联调/测试用
 ├── apps/
@@ -87,9 +98,9 @@ revgate/
 │           ├── schemas.py
 │           └── static/admin.html  # 单文件管理台
 ├── examples/custom_relay.py       # 自定义插件适配器示例
-├── docs/{architecture,adapter-guide,deepseek}.md
+├── docs/{architecture,adapter-guide,deepseek,deepseek-web,free-one-api-study}.md
 ├── CHANGELOG.md
-└── tests/                         # 56 个测试
+└── tests/                         # 70 个测试
 ```
 
 ## 快速开始
@@ -147,6 +158,7 @@ curl -N http://127.0.0.1:3000/v1/chat/completions \
 | `database.url` | 默认 sqlite；换 Postgres 用 `postgresql+asyncpg://...`（需装 `revgate-core[postgres]`） |
 | `watchdog.*` | 心跳巡检开关、周期、单渠道超时、连续失败摘除阈值 |
 | `gateway.first_token_timeout` | 首 token 超时秒数（默认 30，0=不限）；超时即判该渠道失败并切下一个 |
+| `gateway.balance_strategy` | 同优先级内的调度策略：`balanced`（默认，最近使用时间 + 在途请求数×5s 惩罚，适合网页会话渠道）/ `priority`（平滑加权轮询，适合官方 API 多 Key 池）；环境变量 `REVGATE_BALANCE_STRATEGY` |
 | `gateway.inject_reasoning_content` | 默认 `true`：Anthropic→OpenAI 翻译时给带 `tool_calls` 的历史 assistant 消息补 `reasoning_content`（DeepSeek 带 tools 强制要求回传，缺失 400）；上游严格拒绝未知字段时设 `false` |
 | `cache.enabled / ttl / max_items` | 响应缓存开关、TTL 秒数、容量上限（LRU 淘汰） |
 | `plugins` | 额外适配器模块 dotted path 列表；`POST /admin/api/adapters/reload` 可热重载 |
@@ -154,7 +166,7 @@ curl -N http://127.0.0.1:3000/v1/chat/completions \
 
 环境变量覆盖：`REVGATE_HOST`、`REVGATE_PORT`、`REVGATE_ADMIN_TOKEN`、`REVGATE_DATABASE_URL`、`REVGATE_CONFIG`。
 
-**渠道级字段**（管理 API / 管理台）：`priority`（越小越优先）、`weight`（同优先级权重）、`max_concurrency`（0=不限，满时请求跳到下一候选）。
+**渠道级字段**（管理 API / 管理台）：`priority`（越小越优先，跨策略都是第一分组条件）、`model_mapping`（`{"客户端模型名":"上游模型名"}`，映射的键也算渠道可接模型）、`weight`（仅 `priority` 策略同优先级内生效）、`max_concurrency`（0=不限，满时请求跳到下一候选）。
 **Key 级字段**：`quota_tokens`（用量上限，0=不限，超限 429 `quota_exceeded`）、`rpm_limit`（每分钟请求上限，0=不限，超限 429 `rate_limit_exceeded`）。
 
 ## 数据库迁移
@@ -206,12 +218,14 @@ location /revgate/ {
 
 - **v0.1**：OpenAI 兼容接口、渠道/Key/日志、失败切换、心跳巡检、管理台、3 个内置适配器
 - **v0.2**：Anthropic `/v1/messages`、响应缓存、Key 配额与 RPM、渠道并发上限、首 token 超时切换、平滑加权轮询、用量统计、Alembic 迁移 + Postgres 预留、适配器热重载、管理台升级
-- **v0.3（当前）**：工具调用（OpenAI `tool_calls` 透传 + Anthropic `tools`/`tool_use`/`tool_result` 双向翻译，流式/非流式）、Anthropic `thinking` 块 ↔ `reasoning_content` 流式映射、`deepseek` 专用适配器（默认参数/思考配置/自动补 `/v1`）、带 tools 跳过缓存
-- **v0.4**：多节点部署（共享 Postgres + 分布式 RPM）、Prometheus 指标、日志导出与按 Key 计费账单
-- **v0.5**：管理台体验升级（渠道配置表单化、图表）、AES 加密存储渠道凭据
+- **v0.3**：工具调用（OpenAI `tool_calls` 透传 + Anthropic `tools`/`tool_use`/`tool_result` 双向翻译，流式/非流式）、Anthropic `thinking` 块 ↔ `reasoning_content` 流式映射、`deepseek` 专用适配器、带 tools 跳过缓存
+- **v0.4（当前）**：纠偏回归「逆向适配器平台」——适配器能力声明（能力过滤）、`channel.model_mapping`（迁移 0002）、`balanced` 调度策略（默认，对齐 free-one-api 的最近使用+在途打分思路）、`ConversationStore` 会话型适配器骨架、**`deepseek-web` 网页版逆向适配器**（wasm PoW + SSE JSON-Patch 增量 + 思考/搜索/专家模式 + 多轮会话复用）、适配器实例缓存（会话状态跨请求存活）、管理台能力提示/模型映射编辑、`/admin/api/adapters/{type}` 详情
+- **v0.5**：多节点部署（共享 Postgres + 分布式 RPM/会话外置）、`/v1/responses` 协议翻译、网页版适配器的提示词工具协议（可选）、管理台体验升级
+- **v0.6**：Prometheus 指标、日志导出与按 Key 计费账单、AES 加密存储渠道凭据
 
 ## 合规与边界
 
-- 本项目为原创 clean-room 实现，MIT 协议；**不含任何针对具体站点的逆向绕过代码**——`web-session` 只是通用模板，具体私有接口要你自己抓包后填。
-- 用逆向适配器访问第三方服务可能违反该服务条款、存在封号/接口失效风险，请自行评估、自用为主，不要在对外收费产品里把 SLA 押在逆向渠道上（对外商业化建议走 `openai-compat` 接正规/中转渠道）。
+- 本项目为原创 clean-room 实现，MIT 协议；设计思路参考 free-one-api 但**不含其任何代码**（free-one-api 为 AGPL-3.0）。
+- `deepseek-web` 只走 chat.deepseek.com 网页端的正常接口流程（登录态 + 站点自身的 PoW 校验），不逆向私有加密协议、不绕验证码/风控、不伪造浏览器指纹；`sha3_wasm_bg.wasm` 与 `user_token` 均由使用者自行从浏览器取得，不随仓库分发。请低频、个人自用。
+- 用逆向适配器访问第三方服务可能违反该服务条款、存在封号/接口失效风险，请自行评估；不要在对外收费产品里把 SLA 押在逆向渠道上（对外商业化走 `deepseek` / `openai-compat` 正规渠道）。
 - 管理端默认口令必须改；建议反代加 IP 白名单或仅内网访问 `/admin`。

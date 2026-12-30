@@ -7,12 +7,18 @@ import logging
 import time
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from typing import Any
 
 from sqlalchemy import select, update
 
 from .adapter import Adapter, AdapterError, ChatRequest, Delta, get_adapter_class
-from .balancer import Balancer, channel_model_list
+from .balancer import (
+    Balancer,
+    channel_accepts_model,
+    channel_model_names,
+    resolve_upstream_model,
+)
 from .config import AppConfig
 from .db import Database
 from .models import ApiKey, Channel, RequestLog, utcnow
@@ -54,6 +60,10 @@ class GatewayService:
         self._inflight: dict[int, int] = {}
         # RPM 滑动窗口：key_id -> 最近 60 秒内的请求时间戳
         self._rpm_windows: dict[int, deque[float]] = defaultdict(deque)
+        # 适配器实例缓存：channel_id -> (type, config_json, 实例)。
+        # 会话型适配器（如 deepseek-web）需要跨请求保留会话状态，所以不能每个请求都新建实例；
+        # 渠道类型或配置变化时自动重建。热重载适配器后调用 reset_adapters() 清空。
+        self._adapters: dict[int, tuple[str, str, Adapter]] = {}
 
     # ---------------- 鉴权 / 限额 ----------------
     async def authenticate(self, raw_key: str) -> ApiKey:
@@ -82,15 +92,49 @@ class GatewayService:
             dq.append(now)
 
     # ---------------- 渠道实例化 ----------------
-    def build_adapter(self, channel: Channel) -> Adapter:
-        cls = get_adapter_class(channel.type)
+    def _merged_config(self, channel: Channel) -> dict[str, Any]:
         cfg: dict[str, Any] = self.config.adapter_defaults(channel.type)
         try:
             own = json.loads(channel.config or "{}")
         except ValueError:
             own = {}
-        cfg.update(own)
-        return cls(cfg)
+        if isinstance(own, dict):
+            cfg.update(own)
+        return cfg
+
+    def build_adapter(self, channel: Channel) -> Adapter:
+        """新建一个适配器实例（不缓存；看门狗/管理台测试用）。"""
+        cls = get_adapter_class(channel.type)
+        return cls(self._merged_config(channel))
+
+    def get_adapter(self, channel: Channel) -> Adapter:
+        """取渠道对应的长期存活适配器实例（按 type+config 缓存，配置变化自动重建）。"""
+        key = (channel.type, channel.config or "{}")
+        cached = self._adapters.get(channel.id)
+        if cached is not None and cached[0] == key[0] and cached[1] == key[1]:
+            return cached[2]
+        adapter = self.build_adapter(channel)
+        self._adapters[channel.id] = (key[0], key[1], adapter)
+        return adapter
+
+    def reset_adapters(self) -> None:
+        """清空适配器缓存（热重载适配器模块后调用，旧类实例一并释放）。"""
+        self._adapters.clear()
+
+    def _channel_supports_request(self, channel: Channel, needs_functions: bool) -> bool:
+        """能力声明硬过滤：带 tools 的请求只能走声明支持 function call 的适配器。"""
+        try:
+            adapter = self.get_adapter(channel)
+        except KeyError:
+            return False
+        try:
+            if adapter.supported_path() != "/v1/chat/completions":
+                return False
+            if needs_functions and not adapter.function_call_supported():
+                return False
+        except Exception:  # noqa: BLE001 —— 能力声明异常按不支持处理
+            return False
+        return True
 
     # ---------------- 模型列表 ----------------
     async def list_models(self) -> list[str]:
@@ -99,14 +143,14 @@ class GatewayService:
         models: set[str] = set()
         for c in channels:
             if c.healthy:
-                models.update(channel_model_list(c))
+                models.update(channel_model_names(c))
         return sorted(models)
 
     async def ensure_model_available(self, model: str) -> None:
         """在开始流式响应前先确认存在可用渠道，避免 200 之后才发现无渠道。"""
         async with self.db.session() as s:
             channels = (await s.execute(select(Channel).where(Channel.enabled == True))).scalars().all()  # noqa: E712
-        if not any(c.healthy and model in channel_model_list(c) for c in channels):
+        if not any(c.healthy and channel_accepts_model(c, model) for c in channels):
             raise NoChannelError(f"没有可用渠道支持模型 {model}")
 
     # ---------------- 转发 ----------------
@@ -120,8 +164,16 @@ class GatewayService:
         async with self.db.session() as s:
             channels = (await s.execute(select(Channel).where(Channel.enabled == True))).scalars().all()  # noqa: E712
 
-        all_candidates = self.balancer.candidates(channels, req.model)
+        # 带 tools/functions 的请求要求渠道适配器声明 function_call_supported=True
+        needs_functions = bool(req.extra.get("tools") or req.extra.get("functions"))
+        strategy = getattr(self.config.gateway, "balance_strategy", "balanced")
+        all_candidates = self.balancer.candidates(
+            channels, req.model, strategy=strategy, inflight=self._inflight
+        )
+        all_candidates = [c for c in all_candidates if self._channel_supports_request(c, needs_functions)]
         if not all_candidates:
+            if needs_functions:
+                raise NoChannelError(f"没有可用渠道支持模型 {req.model}（带 tools 的请求要求适配器支持 function call）")
             raise NoChannelError(f"没有可用渠道支持模型 {req.model}")
 
         candidates = []
@@ -139,12 +191,16 @@ class GatewayService:
         for channel in candidates:
             started = time.perf_counter()
             self._inflight[channel.id] = self._inflight.get(channel.id, 0) + 1
+            self.balancer.mark_used(channel.id)
             got_first = False
             usage: dict[str, Any] | None = None
             agen = None
             try:
-                adapter = self.build_adapter(channel)
-                agen = adapter.chat(req).__aiter__()
+                adapter = self.get_adapter(channel)
+                # model_mapping：客户端模型名 → 上游模型名（日志里仍记客户端原始模型名）
+                upstream_model = resolve_upstream_model(channel, req.model)
+                effective_req = req if upstream_model == req.model else replace(req, model=upstream_model)
+                agen = adapter.chat(effective_req).__aiter__()
                 while True:
                     try:
                         if not got_first and first_timeout > 0:
@@ -157,6 +213,9 @@ class GatewayService:
                         raise AdapterError(f"首 token 超时（{first_timeout}s 内无任何输出）") from te
                     if delta.usage:
                         usage = delta.usage
+                    # 对外响应里的 model 回填成客户端请求的模型名（与日志口径一致）
+                    if delta.model == upstream_model and upstream_model != req.model:
+                        delta = replace(delta, model=req.model)
                     if not got_first:
                         got_first = True
                         await self._mark_success(channel.id)

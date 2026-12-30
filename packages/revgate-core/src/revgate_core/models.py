@@ -25,6 +25,8 @@ class Channel(Base):
     config: Mapped[str] = mapped_column(Text, default="{}")
     # JSON 字符串：模型列表；为空时由适配器的 supported_models() 兜底
     models: Mapped[str] = mapped_column(Text, default="[]")
+    # JSON 字符串对象：客户端模型名 → 上游模型名（如 {"gpt-4o": "deepseek-chat"}）；键也计入该渠道可接的模型名
+    model_mapping: Mapped[str] = mapped_column(Text, default="{}")
 
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     # 健康状态：由热路径失败或 watchdog 巡检改写；和 enabled 区分开，管理员不用手动重新启用
