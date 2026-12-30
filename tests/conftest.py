@@ -111,6 +111,39 @@ class MockToolsAdapter(Adapter):
             yield Delta(finish_reason="stop", usage={"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7})
 
 
+@register_adapter
+class MockEmuAdapter(Adapter):
+    """仅测试用：没有 tools 协议、但支持提示词模拟的上游（类似 DeepSeek 网页版）。"""
+
+    type_name = "mock-emu"
+    description = "无 tools 协议 + 提示词模拟（仅测试）"
+    config_template = {"models": ["emu-model"], "reply": ""}
+    last_request: ChatRequest | None = None
+
+    def supported_models(self) -> list[str]:
+        return list(self.config.get("models") or ["emu-model"])
+
+    @classmethod
+    def function_call_supported(cls) -> bool:
+        return False
+
+    @classmethod
+    def emulated_function_call(cls) -> bool:
+        return True
+
+    async def test(self) -> tuple[bool, str]:
+        return True, "ok"
+
+    async def chat(self, req: ChatRequest) -> AsyncIterator[Delta]:
+        type(self).last_request = req
+        reply = str(self.config.get("reply") or "")
+        if not reply:
+            reply = '<tool_call>{"name": "get_weather", "arguments": {"city": "南京"}}</tool_call>'
+        for ch in reply:
+            yield Delta(content=ch)
+        yield Delta(finish_reason="stop", usage={"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10})
+
+
 ADMIN_TOKEN = "test-admin-token"
 
 

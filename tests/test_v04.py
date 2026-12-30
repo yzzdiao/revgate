@@ -50,6 +50,7 @@ def test_adapter_list_exposes_capabilities_and_comment(client, admin_headers):
     web = items["deepseek-web"]
     assert web["capabilities"] == {
         "function_call": False,
+        "emulated_function_call": True,  # v0.8.1：网页版可用提示词模拟工具调用
         "stream": True,
         "multi_round": True,
         "supported_path": "/v1/chat/completions",

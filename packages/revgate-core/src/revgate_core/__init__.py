@@ -93,3 +93,12 @@ __all__ = [
     "safe_equals",
     "verify_password",
 ]
+
+from .toolcall import (
+    build_emulated_request,
+    build_tool_instructions,
+    emulate_tool_calls,
+    flatten_messages_for_emulation,
+)
+
+__all__ = [*__all__, "build_emulated_request", "build_tool_instructions", "emulate_tool_calls", "flatten_messages_for_emulation"]

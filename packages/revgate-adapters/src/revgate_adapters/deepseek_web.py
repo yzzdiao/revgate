@@ -349,6 +349,11 @@ class DeepSeekWebAdapter(Adapter):
     }
 
     @classmethod
+    def emulated_function_call(cls) -> bool:
+        # 网页版没有 tools 协议，但可以用提示词模拟（网关 toolcall 层负责编译与解析）
+        return True
+
+    @classmethod
     def function_call_supported(cls) -> bool:
         return False
 
@@ -520,6 +525,7 @@ class DeepSeekWebAdapter(Adapter):
             req.messages,
             conversation_id=str(conv_id) if conv_id else None,
             sticky_single_turn=bool(self.config.get("sticky_single_turn", True)),
+            prefer_continue=bool(extra.get("_tool_continuation")),
         )
         switches = self._resolve_switches(req.model, req.extra or {})
         st = _StreamState()

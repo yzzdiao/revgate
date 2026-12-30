@@ -1,5 +1,18 @@
 # 变更日志
 
+## v0.8.1
+
+工具调用模拟（function calling emulation）：让没有 tools 协议的上游（如 DeepSeek 网页版）也能服务 Agent / IDE 类客户端。
+
+- 新增 `revgate_core.toolcall`：把请求里的 `tools` / `functions` 编译成系统提示，模型按约定输出 `<tool_call>{"name":...,"arguments":{...}}</tool_call>`，网关流式解析后还原成标准 OpenAI `tool_calls`（`finish_reason=tool_calls`），客户端零改动；
+  - 流式解析支持标记被切成多个 chunk、闭合标记缺失、```json 代码块等形态；解析失败降级为普通正文，不吞字；
+  - `tool` 角色消息与 `assistant.tool_calls` 会改写成纯文本，工具回合可正常继续；
+  - 工具回合（客户端回传工具结果）自动续用同一上游会话，避免每轮新建网页对话；
+- 适配器能力新增 `emulated_function_call()`：`deepseek-web` 声明为 True；渠道配置 `tool_emulation: false` 可单独关闭；
+- 无可用渠道时的报错改为可操作提示（说明带 tools 却没有原生/模拟能力，以及如何开启）；
+- 管理台渠道页能力文案区分「支持 / 提示词模拟 / 不支持」；
+- 测试 110 个全绿。
+
 ## v0.8.0
 
 登录体系统一重构（账号即身份，管理员只是 role；管理口令仅保留在服务端应急）：

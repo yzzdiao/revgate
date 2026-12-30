@@ -23,6 +23,7 @@ from .config import AppConfig
 from .db import Database
 from .models import ApiKey, Channel, RequestLog, utcnow
 from .security import hash_key
+from .toolcall import build_emulated_request, emulate_tool_calls
 
 log = logging.getLogger("revgate.service")
 
@@ -121,8 +122,19 @@ class GatewayService:
         """清空适配器缓存（热重载适配器模块后调用，旧类实例一并释放）。"""
         self._adapters.clear()
 
+    @staticmethod
+    def _emulation_enabled(adapter: Adapter) -> bool:
+        """适配器没原生 tools 协议时，是否允许用提示词模拟兜底（渠道可用 tool_emulation: false 关闭）。"""
+        try:
+            if not adapter.emulated_function_call():
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+        flag = (adapter.config or {}).get("tool_emulation")
+        return flag is not False
+
     def _channel_supports_request(self, channel: Channel, needs_functions: bool) -> bool:
-        """能力声明硬过滤：带 tools 的请求只能走声明支持 function call 的适配器。"""
+        """能力声明硬过滤：带 tools 的请求走「原生支持 function call」或「可模拟工具调用」的渠道。"""
         try:
             adapter = self.get_adapter(channel)
         except KeyError:
@@ -130,7 +142,7 @@ class GatewayService:
         try:
             if adapter.supported_path() != "/v1/chat/completions":
                 return False
-            if needs_functions and not adapter.function_call_supported():
+            if needs_functions and not adapter.function_call_supported() and not self._emulation_enabled(adapter):
                 return False
         except Exception:  # noqa: BLE001 —— 能力声明异常按不支持处理
             return False
@@ -195,7 +207,11 @@ class GatewayService:
         all_candidates = [c for c in all_candidates if self._channel_supports_request(c, needs_functions)]
         if not all_candidates:
             if needs_functions:
-                raise NoChannelError(f"没有可用渠道支持模型 {req.model}（带 tools 的请求要求适配器支持 function call）")
+                raise NoChannelError(
+                    f"没有可用渠道支持模型 {req.model} 的工具调用：该请求带了 tools，"
+                    "但所有候选渠道既没有原生 function call，也没有开启工具调用模拟。"
+                    "可换个支持 tools 的模型，或在渠道配置里设置 tool_emulation: true"
+                )
             raise NoChannelError(f"没有可用渠道支持模型 {req.model}")
 
         candidates = []
@@ -222,7 +238,13 @@ class GatewayService:
                 # model_mapping：客户端模型名 → 上游模型名（日志里仍记客户端原始模型名）
                 upstream_model = resolve_upstream_model(channel, req.model)
                 effective_req = req if upstream_model == req.model else replace(req, model=upstream_model)
+                emulate = needs_functions and not adapter.function_call_supported()
+                if emulate:
+                    # 上游没有 tools 协议：把 tools 编译成系统提示，回复里的 <tool_call> 再解析回标准 tool_calls
+                    effective_req = build_emulated_request(effective_req)
                 agen = adapter.chat(effective_req).__aiter__()
+                if emulate:
+                    agen = emulate_tool_calls(agen).__aiter__()
                 while True:
                     try:
                         if not got_first and first_timeout > 0:

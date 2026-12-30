@@ -177,12 +177,15 @@ class ConversationStore:
         *,
         conversation_id: str | None = None,
         sticky_single_turn: bool = False,
+        prefer_continue: bool = False,
     ) -> TurnPlan:
         """判断本轮能否续用旧远端会话，并给出要发给上游的 prompt。
 
         - ``conversation_id``：客户端显式给的对话 id（chat_id/session_id），有则优先按它挂会话槽；
         - ``sticky_single_turn``：客户端每次只发一条 user 消息（不带历史）时，
-          沿用最近一条远端会话，保证始终在同一个网页会话里聊下去。
+          沿用最近一条远端会话，保证始终在同一个网页会话里聊下去；
+        - ``prefer_continue``：本轮是「工具调用回合」（客户端把上一轮的工具结果发回来），
+          这种回放的 assistant 正文往往是 tool_calls 而非文本，比对不上，直接续用最近会话。
         """
         msgs = [m for m in (messages or []) if isinstance(m, dict)]
         fp = conversation_fingerprint(msgs, conversation_id)
@@ -199,6 +202,15 @@ class ConversationStore:
             and assistant_prev is not None
             and assistant_matches(assistant_prev, rec.last_assistant)
         )
+        # 工具调用回合：客户端只回传工具结果，assistant 正文不是文本，直接续用最近会话
+        if not can_reuse and prefer_continue and tail_is_user and len(self._records) > 0:
+            last_key = next(reversed(self._records))
+            cont = self._records[last_key]
+            if cont.remote_session_id:
+                self._records.move_to_end(last_key)
+                cont.turns += 1
+                return TurnPlan(reuse=True, prompt=last_user, record=cont, is_new_remote_session=False)
+
         # 粘性单轮模式：只有一条 user 消息、没带历史时，续用最近更新的那条远端会话
         if (
             not can_reuse

@@ -130,6 +130,15 @@ class Adapter(ABC):
         return True
 
     @classmethod
+    def emulated_function_call(cls) -> bool:
+        """是否支持用「提示词模拟」补上 function calling（适配器本身没有 tools 协议时）。
+
+        为 True 时，网关会把 tools 编译成系统提示，再把模型输出的 <tool_call> 块解析回标准
+        OpenAI tool_calls，客户端无需改动；渠道配置里可用 tool_emulation: false 关闭。
+        """
+        return False
+
+    @classmethod
     def stream_mode_supported(cls) -> bool:
         """是否原生支持流式增量。为 False 时适配器整包返回一个 Delta，由网关按流式逐块下发。"""
         return True
@@ -191,6 +200,7 @@ def adapter_info(cls: type[Adapter], name: str | None = None) -> dict[str, Any]:
         "config_comment": cls.config_comment(),
         "capabilities": {
             "function_call": bool(cls.function_call_supported()),
+            "emulated_function_call": bool(cls.emulated_function_call()),
             "stream": bool(cls.stream_mode_supported()),
             "multi_round": bool(cls.multi_round_supported()),
             "supported_path": cls.supported_path(),

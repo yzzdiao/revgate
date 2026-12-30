@@ -884,7 +884,8 @@ async function loadAdapters() {
 function capabilityText(a) {
   const c = a && a.capabilities; if (!c) return "";
   const yes = (v) => v ? "支持" : "不支持";
-  return `能力：流式 ${yes(c.stream)} · 函数调用 ${yes(c.function_call)} · 多轮 ${yes(c.multi_round)}`;
+  const fc = c.function_call ? "支持" : (c.emulated_function_call ? "提示词模拟" : "不支持");
+  return `能力：流式 ${yes(c.stream)} · 函数调用 ${fc} · 多轮 ${yes(c.multi_round)}`;
 }
 function fillTemplate() {
   const type = $("chType").value;
