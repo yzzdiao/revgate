@@ -1,5 +1,25 @@
 # 变更日志
 
+## v0.5.0 — 2026-12-30
+
+生产部署就绪版：真正跑在服务器上（Docker + Nginx HTTPS）所需的工程化补齐，外加管理台最关键的一块缺失——渠道编辑。
+
+### 新增
+- **CORS**：`server.cors_origins`（默认 `["*"]`，环境变量 `REVGATE_CORS_ORIGINS` 逗号分隔，`[]` 关闭）。浏览器端聊天客户端（NextChat / Lobe 等前端直调 API）需要，`/v1/*` 与 `/admin/api/*` 均可跨域（鉴权仍靠 Bearer Key / X-Admin-Token）。
+- **管理台渠道编辑**：渠道列表新增「编辑」——回填名称/类型/模型/优先级/权重/并发/配置 JSON/模型映射，保存走 `PATCH /admin/api/channels/{id}`（类型不可改）；换过期 `user_token` 不必删了重建。编辑模式下模型留空提交 `[]`（回落适配器默认）。
+- **`deploy/` 目录**：`nginx-revgate-http.conf`（证书签发前 HTTP 反代，含 ACME webroot）、`nginx-revgate-ssl.conf`（HTTPS 正式配置：HTTP→HTTPS 跳转、TLS1.2/1.3、HSTS、SSE 关缓冲/600s 超时/`X-Accel-Buffering: no`）、`enable-revgate-https.sh`（幂等：DNS 未生效退出码 2，证书签发+安装+切 HTTPS+reload，可被定时重试）。
+- **`docs/deploy.md`**：服务器部署手册（Docker 构建、`.env`/`config.yaml`/`data/` 布局、Nginx + Cloudflare DNS + acme.sh HTTP-01、升级流程、凭据与安全清单、备份恢复）。
+
+### 变更
+- **`PATCH /admin/api/channels/{id}` 改 config 时复位健康状态**：`healthy=True`、`fail_count=0`、`last_error=None`——换 token / 改 wasm 路径后被 watchdog 摘除的渠道可立即恢复调度；仅改名字不影响健康状态。
+- **Dockerfile 重写为生产镜像**：去掉 ghcr.io 的 uv 依赖改为 pip 安装三个 workspace 包（默认腾讯云内网 PyPI 镜像，`--build-arg PIP_INDEX_URL` 可换），`revgate-adapters[deepseek-web]` 把 wasmtime 打进镜像；非 root 用户（uid 10001）；镜像内置 `HEALTHCHECK`（python 标准库探 `/healthz`）。
+- **docker-compose.yml**：`REVGATE_ADMIN_TOKEN` 必填（缺失直接报错，无默认口令）、宿主端口默认 `127.0.0.1:8787`（`.env` 的 `REVGATE_BIND` 可改）、日志 json-file 轮转（10m×3）、镜像 tag `revgate:0.5.0`。
+- 版本号统一 `0.5.0`；`uv.lock` 重新生成（v0.4 漏更，补入 `wasmtime 51.0.0` 与 0.5.0 包版本）；根 `pyproject.toml` 增加 `deepseek-web` 聚合 extra（`uv sync --extra deepseek-web` 一次装齐，服务器/开发机适用）。
+
+### 测试
+- 测试数 70 → 75：新增 `tests/test_v05.py`（5 个）：CORS 预检与实际请求头、`cors_origins=[]` 关闭跨域、渠道失败被摘除后仅改名字不复位 / 改 config 复位健康、管理台编辑入口存在、`config.example.yaml` 加载后 `cors_origins=["*"]` 与 `balance_strategy="balanced"`。
+- 实机验证（腾讯云 Ubuntu 24.04 + Docker，2026-12-30）：`docker compose up -d --build` 构建成功并 `Up (healthy)`；容器内（uid 10001）用 `/app/data/sha3_wasm_bg.wasm` 跑真实样例挑战得 `answer=86022`（0.25s）；经 Nginx 反代验证非流式 JSON、SSE 流式、CORS 预检、`/admin` 与管理 API 全部正常。
+
 ## v0.4.0 — 2026-12-30
 
 纠偏版本：按 `docs/free-one-api-study.md` 的对照结论，把重心拉回「逆向适配器平台」内核，补齐 4 个骨架 + 1 个真实网页渠道。用户定位：**反代 DeepSeek —— 网页版逆向为主（B）、官方 API 为辅（A）**。

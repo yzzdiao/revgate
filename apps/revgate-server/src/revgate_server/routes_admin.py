@@ -169,6 +169,10 @@ async def update_channel(request: Request, channel_id: int, body: ChannelUpdate)
             ch.name = body.name
         if body.config is not None:
             ch.config = json.dumps(body.config, ensure_ascii=False)
+            # 配置变了（比如换了新 token / 新 wasm 路径）视为人工修复：清掉摘除状态让调度器立刻重试
+            ch.healthy = True
+            ch.fail_count = 0
+            ch.last_error = None
         if body.models is not None:
             ch.models = json.dumps(body.models, ensure_ascii=False)
         if body.model_mapping is not None:

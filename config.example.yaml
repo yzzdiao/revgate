@@ -2,6 +2,9 @@
 server:
   host: 127.0.0.1   # 容器内用 REVGATE_HOST=0.0.0.0 覆盖；裸机部署放在反代后面保持本机回环
   port: 3000
+  # 允许跨域调用 /v1/* 与 /admin/api/* 的来源。浏览器端聊天客户端（NextChat/Lobe 等前端直连 API）需要
+  # ["*"] = 任意来源（安全靠 Bearer Key / X-Admin-Token）；只给自己程序用可收紧为具体域名；[] = 关闭 CORS
+  cors_origins: ["*"]
 
 admin:
   # 管理台密码 / 管理 API 的 X-Admin-Token。生产环境必须改，改完重启生效

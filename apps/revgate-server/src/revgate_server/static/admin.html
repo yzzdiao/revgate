@@ -84,7 +84,7 @@
 
   <section id="tab-channels" class="hidden">
     <div class="card">
-      <h2>新增渠道 <button class="ghost" style="float:right" onclick="reloadAdapters()">重载适配器</button></h2>
+      <h2><span id="chFormTitle">新增渠道</span> <span id="chEditNote" class="tag ok hidden"></span> <button class="ghost" style="float:right" onclick="reloadAdapters()">重载适配器</button></h2>
       <div class="row">
         <div class="field"><label>名称</label><input id="chName" placeholder="deepseek-main" /></div>
         <div class="field"><label>适配器类型</label><select id="chType" onchange="fillTemplate()"></select></div>
@@ -92,7 +92,8 @@
         <div class="field"><label>优先级（越小越优先）</label><input id="chPriority" type="number" value="10" style="width:90px" /></div>
         <div class="field"><label>权重</label><input id="chWeight" type="number" value="1" min="1" style="width:70px" /></div>
         <div class="field"><label>并发上限（0=不限）</label><input id="chMaxConc" type="number" value="0" min="0" style="width:90px" /></div>
-        <button class="primary" onclick="createChannel()">创建</button>
+        <button class="primary" id="chSubmitBtn" onclick="createChannel()">创建</button>
+        <button class="ghost hidden" id="chCancelBtn" onclick="cancelEdit()">取消编辑</button>
       </div>
       <div class="field" style="margin-top:10px"><label>配置 JSON（按适配器模板填写）</label><textarea id="chConfig"></textarea>
         <div id="chAdapterNote" class="muted" style="font-size:12px;max-width:620px;margin-top:4px"></div></div>
@@ -133,6 +134,8 @@
 <script>
 let TOKEN = localStorage.getItem("revgate_admin_token") || "";
 let ADAPTERS = [];
+let CHANNELS = [];
+let EDIT_ID = null;   // 非空 = 正在编辑该渠道（保存走 PATCH，不新建）
 
 function toast(msg, ms = 2600) {
   const t = document.getElementById("toast");
@@ -229,7 +232,8 @@ function fillTemplate() {
 
 async function loadChannels() {
   const d = await api("/channels");
-  document.getElementById("chBody").innerHTML = d.items.map((c) => {
+  CHANNELS = d.items;
+  document.getElementById("chBody").innerHTML = CHANNELS.map((c) => {
     const status = !c.enabled ? '<span class="tag off">已停用</span>'
       : (c.healthy ? '<span class="tag ok">健康</span>' : `<span class="tag bad">异常 ×${c.fail_count}</span>`);
     return `<tr>
@@ -239,6 +243,7 @@ async function loadChannels() {
       <td>${c.priority}</td><td>${c.weight}</td><td>${c.max_concurrency || "∞"}</td><td>${status}</td>
       <td class="err">${esc(c.last_error || "")}</td>
       <td style="white-space:nowrap">
+        <button class="ghost" onclick="editChannel(${c.id})">编辑</button>
         <button class="ghost" onclick="testChannel(${c.id})">测试</button>
         <button class="ghost" onclick="toggleChannel(${c.id}, ${!c.enabled})">${c.enabled ? "停用" : "启用"}</button>
         <button class="danger" onclick="delChannel(${c.id})">删除</button>
@@ -246,6 +251,44 @@ async function loadChannels() {
   }).join("") || '<tr><td colspan="11" class="muted">还没有渠道</td></tr>';
 }
 
+function editChannel(id) {
+  const c = CHANNELS.find((x) => x.id === id); if (!c) return;
+  EDIT_ID = id;
+  document.getElementById("chFormTitle").textContent = "编辑渠道 #" + c.id;
+  const note = document.getElementById("chEditNote");
+  note.textContent = "编辑中"; note.classList.remove("hidden");
+  document.getElementById("chName").value = c.name;
+  const sel = document.getElementById("chType");
+  sel.value = c.type; sel.disabled = true;   // 适配器类型创建后不可改
+  document.getElementById("chModels").value = (c.models || []).join(",");
+  document.getElementById("chPriority").value = c.priority;
+  document.getElementById("chWeight").value = c.weight;
+  document.getElementById("chMaxConc").value = c.max_concurrency || 0;
+  document.getElementById("chConfig").value = JSON.stringify(c.config || {}, null, 2);
+  document.getElementById("chMapping").value = JSON.stringify(c.model_mapping || {}, null, 2);
+  const a = ADAPTERS.find((x) => x.type === c.type);
+  const caps = a && a.capabilities ? a.capabilities : null;
+  const capText = caps ? `能力: 流式=${caps.stream ? "✓" : "✗"} 函数调用=${caps.function_call ? "✓" : "✗"} 多轮=${caps.multi_round ? "✓" : "✗"}` : "";
+  document.getElementById("chAdapterNote").textContent = [capText, a && a.config_comment ? a.config_comment : ""].filter(Boolean).join(" ｜ ");
+  document.getElementById("chSubmitBtn").textContent = "保存修改";
+  document.getElementById("chCancelBtn").classList.remove("hidden");
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+function cancelEdit() {
+  EDIT_ID = null;
+  document.getElementById("chFormTitle").textContent = "新增渠道";
+  document.getElementById("chEditNote").classList.add("hidden");
+  document.getElementById("chName").value = "";
+  document.getElementById("chModels").value = "";
+  document.getElementById("chPriority").value = 10;
+  document.getElementById("chWeight").value = 1;
+  document.getElementById("chMaxConc").value = 0;
+  document.getElementById("chMapping").value = "";
+  const sel = document.getElementById("chType"); sel.disabled = false;
+  fillTemplate();
+  document.getElementById("chSubmitBtn").textContent = "创建";
+  document.getElementById("chCancelBtn").classList.add("hidden");
+}
 async function createChannel() {
   try {
     const cfg = JSON.parse(document.getElementById("chConfig").value || "{}");
@@ -253,7 +296,6 @@ async function createChannel() {
     const modelsRaw = document.getElementById("chModels").value.trim();
     const body = {
       name: document.getElementById("chName").value.trim(),
-      type: document.getElementById("chType").value,
       config: cfg,
       model_mapping: mapping,
       priority: parseInt(document.getElementById("chPriority").value || "10", 10),
@@ -262,10 +304,20 @@ async function createChannel() {
       models: modelsRaw ? modelsRaw.split(",").map((s) => s.trim()).filter(Boolean) : null,
     };
     if (!body.name) return toast("请填写渠道名称");
-    await api("/channels", { method: "POST", body: JSON.stringify(body) });
-    document.getElementById("chName").value = "";
-    toast("渠道已创建"); await loadChannels(); await loadOverview();
-  } catch (e) { toast("创建失败: " + e.message, 4000); }
+    if (EDIT_ID) {
+      // 编辑：不提交 type（不可改）；models 留空时传 [] 表示用适配器默认
+      if (!body.models) body.models = [];
+      await api(`/channels/${EDIT_ID}`, { method: "PATCH", body: JSON.stringify(body) });
+      toast("渠道已保存（健康状态已复位，下次请求即生效）");
+      cancelEdit();
+    } else {
+      body.type = document.getElementById("chType").value;
+      await api("/channels", { method: "POST", body: JSON.stringify(body) });
+      document.getElementById("chName").value = "";
+      toast("渠道已创建");
+    }
+    await loadChannels(); await loadOverview();
+  } catch (e) { toast((EDIT_ID ? "保存失败: " : "创建失败: ") + e.message, 4000); }
 }
 async function toggleChannel(id, enabled) {
   try { await api(`/channels/${id}`, { method: "PATCH", body: JSON.stringify({ enabled }) }); await loadChannels(); }

@@ -1,6 +1,6 @@
 [project]
 name = "revgate-workspace"
-version = "0.4.0"
+version = "0.5.0"
 description = "RevGate — 自研 LLM 逆向网关 monorepo（uv workspace 根）"
 requires-python = ">=3.11"
 # 根是 virtual 项目：把全部 member 列为依赖，`uv sync` 一次装齐整个 workspace
@@ -9,6 +9,11 @@ dependencies = [
     "revgate-adapters",
     "revgate-server",
 ]
+
+[project.optional-dependencies]
+# 生产镜像 / 服务器一次性装齐（含 deepseek-web 解 PoW 需要的 wasmtime）：
+#   uv sync --frozen --extra deepseek-web   或   uv sync --extra deepseek-web
+deepseek-web = ["revgate-adapters[deepseek-web]"]
 
 [tool.uv.sources]
 revgate-core = { workspace = true }

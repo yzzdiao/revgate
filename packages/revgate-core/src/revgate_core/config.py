@@ -13,6 +13,9 @@ class ServerConfig(BaseModel):
     host: str = "127.0.0.1"
     # 生产环境放在反代后面时保持 127.0.0.1，由 Nginx/Caddy 转发
     port: int = 3000
+    # 允许跨域访问 /v1/* 与 /admin/api/* 的来源；["*"] = 任意来源（鉴权靠 Bearer Key / X-Admin-Token）
+    # 浏览器端聊天客户端（NextChat/Lobe 等直接在前端调 API）需要它；只给自己脚本用可改为 ["https://your.app"] 或 []
+    cors_origins: list[str] = Field(default_factory=lambda: ["*"])
 
 
 class AdminConfig(BaseModel):
@@ -84,6 +87,9 @@ def _apply_env_overrides(cfg: AppConfig) -> AppConfig:
         cfg.database.url = v
     if v := os.environ.get("REVGATE_BALANCE_STRATEGY"):
         cfg.gateway.balance_strategy = v  # type: ignore[assignment]
+    if v := os.environ.get("REVGATE_CORS_ORIGINS"):
+        # 逗号分隔，例如 "https://a.com,https://b.com"；"*" 表示任意来源
+        cfg.server.cors_origins = [x.strip() for x in v.split(",") if x.strip()]
     return cfg
 
 

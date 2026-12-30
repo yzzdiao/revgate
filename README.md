@@ -4,7 +4,7 @@
 
 - 定位上对标 [RockChinQ/free-one-api](https://github.com/RockChinQ/free-one-api)，但是 **clean-room 重写**，不复制其任何代码：free-one-api 是 AGPL-3.0（对外提供服务即触发传染），本项目用 MIT，方便你长期迭代、闭源、商用。
 - 技术栈：Python 3.12 + FastAPI + SQLAlchemy 2（async）+ Alembic + uv workspace + pytest。
-- 当前版本 **v0.4.0**，70 个测试全绿。
+- 当前版本 **v0.5.0**，75 个测试全绿。
 - **主要用途：反代 DeepSeek —— 网页版逆向为主（B）、官方 API 为辅（A）**：
   - B：`deepseek-web` 适配器（`userToken` + 本地 wasm 解 PoW + SSE JSON-Patch 增量 + 多轮会话复用，支持深度思考/联网搜索/专家模式组合），部署见 [docs/deepseek-web.md](docs/deepseek-web.md)；
   - A：`deepseek` 适配器（官方 API，带 tools/thinking，Claude Code 经 `/v1/messages` 直连），部署见 [docs/deepseek.md](docs/deepseek.md)；
@@ -100,7 +100,8 @@ revgate/
 ├── examples/custom_relay.py       # 自定义插件适配器示例
 ├── docs/{architecture,adapter-guide,deepseek,deepseek-web,free-one-api-study}.md
 ├── CHANGELOG.md
-└── tests/                         # 70 个测试
+├── deploy/                        # 服务器部署件：Nginx 反代配置（HTTP/HTTPS）+ HTTPS 启用脚本
+└── tests/                         # 75 个测试
 ```
 
 ## 快速开始
@@ -154,6 +155,7 @@ curl -N http://127.0.0.1:3000/v1/chat/completions \
 | 键 | 说明 |
 |---|---|
 | `server.host / port` | 监听地址；裸机放在反代后面保持 `127.0.0.1` |
+| `server.cors_origins` | 允许跨域调用 `/v1/*` 与 `/admin/api/*` 的来源列表，默认 `["*"]`（浏览器端聊天客户端直连 API 需要）；`[]` 关闭；环境变量 `REVGATE_CORS_ORIGINS`（逗号分隔） |
 | `admin.token` | 管理台密码 / `X-Admin-Token`。**务必改掉默认值** |
 | `database.url` | 默认 sqlite；换 Postgres 用 `postgresql+asyncpg://...`（需装 `revgate-core[postgres]`） |
 | `watchdog.*` | 心跳巡检开关、周期、单渠道超时、连续失败摘除阈值 |
@@ -164,9 +166,9 @@ curl -N http://127.0.0.1:3000/v1/chat/completions \
 | `plugins` | 额外适配器模块 dotted path 列表；`POST /admin/api/adapters/reload` 可热重载 |
 | `adapters.<type>` | 每个适配器类型的全局默认配置，渠道自身 config 覆盖它 |
 
-环境变量覆盖：`REVGATE_HOST`、`REVGATE_PORT`、`REVGATE_ADMIN_TOKEN`、`REVGATE_DATABASE_URL`、`REVGATE_CONFIG`。
+环境变量覆盖：`REVGATE_HOST`、`REVGATE_PORT`、`REVGATE_ADMIN_TOKEN`、`REVGATE_DATABASE_URL`、`REVGATE_CONFIG`、`REVGATE_BALANCE_STRATEGY`、`REVGATE_CORS_ORIGINS`。
 
-**渠道级字段**（管理 API / 管理台）：`priority`（越小越优先，跨策略都是第一分组条件）、`model_mapping`（`{"客户端模型名":"上游模型名"}`，映射的键也算渠道可接模型）、`weight`（仅 `priority` 策略同优先级内生效）、`max_concurrency`（0=不限，满时请求跳到下一候选）。
+**渠道级字段**（管理 API / 管理台）：`priority`（越小越优先，跨策略都是第一分组条件）、`model_mapping`（`{"客户端模型名":"上游模型名"}`，映射的键也算渠道可接模型）、`weight`（仅 `priority` 策略同优先级内生效）、`max_concurrency`（0=不限，满时请求跳到下一候选）。管理台渠道列表支持**编辑**（改配置/映射/优先级/模型等，保存走 PATCH；改 `config` 会复位健康状态，换 token 后无需删建）。
 **Key 级字段**：`quota_tokens`（用量上限，0=不限，超限 429 `quota_exceeded`）、`rpm_limit`（每分钟请求上限，0=不限，超限 429 `rate_limit_exceeded`）。
 
 ## 数据库迁移
@@ -183,27 +185,24 @@ uv run alembic downgrade -1                    # 回退一步
 
 ## 部署
 
-```bash
-# Docker（推荐）
-docker compose up -d --build
+生产部署（Docker 构建 + 非 root 运行 + 健康检查 + Nginx HTTPS 反代 + acme 证书 + 密钥/凭据服务端落地）完整步骤见 **[docs/deploy.md](docs/deploy.md)**，要点：
 
-# 本地打包镜像上传（不走 CI）
-docker build -t revgate:0.2.0 .
-docker save revgate:0.2.0 | gzip > revgate-0.2.0.tar.gz
-# 服务器：docker load < revgate-0.2.0.tar.gz && docker compose up -d --no-build
+```bash
+# 服务器上：/opt/revgate 放代码 + .env（REVGATE_ADMIN_TOKEN=...）+ config.yaml + data/
+cd /opt/revgate && docker compose up -d --build   # 镜像内已含 wasmtime（deepseek-web 解 PoW 用）
+docker compose ps                                  # 等 healthy；服务只监听 127.0.0.1:8787
 ```
 
-> 注：编写环境无 Docker，`Dockerfile` / `docker-compose.yml` 未实际 build 验证（**未验证**）；首次部署请本地 build 一次。
-
-反向代理要点（SSE 必须关缓冲）：
+反向代理要点（SSE 必须关缓冲，仓库内 `deploy/nginx-revgate-ssl.conf` 已按此写好）：
 
 ```nginx
-location /revgate/ {
-    proxy_pass http://127.0.0.1:3000/;
+location / {
+    proxy_pass http://127.0.0.1:8787;
     proxy_http_version 1.1;
     proxy_buffering off;
     proxy_cache off;
     proxy_read_timeout 600s;
+    add_header X-Accel-Buffering no;
 }
 ```
 
@@ -220,8 +219,9 @@ location /revgate/ {
 - **v0.2**：Anthropic `/v1/messages`、响应缓存、Key 配额与 RPM、渠道并发上限、首 token 超时切换、平滑加权轮询、用量统计、Alembic 迁移 + Postgres 预留、适配器热重载、管理台升级
 - **v0.3**：工具调用（OpenAI `tool_calls` 透传 + Anthropic `tools`/`tool_use`/`tool_result` 双向翻译，流式/非流式）、Anthropic `thinking` 块 ↔ `reasoning_content` 流式映射、`deepseek` 专用适配器、带 tools 跳过缓存
 - **v0.4（当前）**：纠偏回归「逆向适配器平台」——适配器能力声明（能力过滤）、`channel.model_mapping`（迁移 0002）、`balanced` 调度策略（默认，对齐 free-one-api 的最近使用+在途打分思路）、`ConversationStore` 会话型适配器骨架、**`deepseek-web` 网页版逆向适配器**（wasm PoW + SSE JSON-Patch 增量 + 思考/搜索/专家模式 + 多轮会话复用）、适配器实例缓存（会话状态跨请求存活）、管理台能力提示/模型映射编辑、`/admin/api/adapters/{type}` 详情
-- **v0.5**：多节点部署（共享 Postgres + 分布式 RPM/会话外置）、`/v1/responses` 协议翻译、网页版适配器的提示词工具协议（可选）、管理台体验升级
-- **v0.6**：Prometheus 指标、日志导出与按 Key 计费账单、AES 加密存储渠道凭据
+- **v0.5（当前）**：生产部署就绪——Docker 镜像改为 pip 安装 + 含 wasmtime 可选依赖 + 非 root + `/healthz` HEALTHCHECK、compose 必填管理口令 + 127.0.0.1 绑定、`server.cors_origins` 跨域（浏览器客户端直连）、管理台**渠道编辑**（PATCH，改 config 复位健康状态）、`deploy/` Nginx HTTP/HTTPS 反代配置与幂等 HTTPS 启用脚本、`docs/deploy.md` 服务器部署手册
+- **v0.6**：多节点部署（共享 Postgres + 分布式 RPM/会话外置）、`/v1/responses` 协议翻译、网页版适配器的提示词工具协议（可选）、管理台体验升级
+- **v0.7**：Prometheus 指标、日志导出与按 Key 计费账单、AES 加密存储渠道凭据
 
 ## 合规与边界
 

@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
 from revgate_core import (
@@ -62,12 +63,21 @@ def create_app(
                     pass
             await db.dispose()
 
-    app = FastAPI(title="RevGate", version="0.4.0", lifespan=lifespan)
+    app = FastAPI(title="RevGate", version="0.5.0", lifespan=lifespan)
     app.state.config = cfg
     app.state.db = db
     app.state.service = service
     app.state.watchdog = watchdog
     app.state.cache = cache
+
+    # 浏览器端直接调 API 的客户端（NextChat / Lobe 等）需要 CORS；来源列表来自 server.cors_origins
+    if cfg.server.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cfg.server.cors_origins,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
 
     app.include_router(openai_router)
     app.include_router(anthropic_router)

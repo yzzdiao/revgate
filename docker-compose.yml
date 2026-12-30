@@ -1,15 +1,28 @@
+# RevGate 服务器编排（放到 /opt/revgate，与 .env、config.yaml、data/ 同目录）
+# 启动 / 更新：cd /opt/revgate && docker compose up -d --build
+# 只绑 127.0.0.1，由宿主机 Nginx 做 HTTPS 反代（见 deploy/nginx-revgate-*.conf）
 services:
   revgate:
     build: .
-    image: revgate:latest
+    image: revgate:0.5.0
     container_name: revgate
     restart: unless-stopped
     ports:
-      - "127.0.0.1:3000:3000"   # 只绑本机，由反代对外
+      # 宿主机监听地址端口可改：.env 里 REVGATE_BIND=127.0.0.1:8787
+      - "${REVGATE_BIND:-127.0.0.1:8787}:3000"
     environment:
-      # 生产环境务必改掉；也可以用 .env 文件注到宿主机
-      REVGATE_ADMIN_TOKEN: ${REVGATE_ADMIN_TOKEN:-change-me-please}
+      REVGATE_HOST: 0.0.0.0
+      REVGATE_PORT: 3000
+      # 管理台口令 / 管理 API 的 X-Admin-Token：必须从 .env 注入，不再提供默认值
+      REVGATE_ADMIN_TOKEN: ${REVGATE_ADMIN_TOKEN:?请在 /opt/revgate/.env 设置 REVGATE_ADMIN_TOKEN}
       REVGATE_DATABASE_URL: sqlite+aiosqlite:////app/data/revgate.db
+      REVGATE_CONFIG: /app/config.yaml
+      TZ: Asia/Shanghai
     volumes:
       - ./data:/app/data
       - ./config.yaml:/app/config.yaml:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
