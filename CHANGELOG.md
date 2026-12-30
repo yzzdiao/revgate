@@ -1,5 +1,25 @@
 # 变更日志
 
+## v0.6.0 — 2026-12-30
+
+**多用户控制台 + 每人独立 DeepSeek + 全新设计的总控台界面（设计总师）**，解决三个体验问题：不用再手动搬 userToken、令牌不再全员共用一把、管理台标签/状态展示重做。
+
+### 新增
+- **用户账号体系**：`users` / `user_sessions` 表（迁移 `0003_users_ownership`），PBKDF2 口令哈希，HttpOnly Cookie 会话（30 天），支持注册 / 登录 / 退出；`/api/auth/*`、`/api/me`。
+- **每人独立令牌**：`api_keys.user_id`；`/api/me/keys` CRUD 只能操作自己的 Key；`/v1` 仍用 `Authorization: Bearer sk-rev-...`，无需改客户端。
+- **渠道归属与隔离**：`channels.owner_user_id`（NULL=系统共享，所有人可用；非空=仅属主可用）。`GatewayService` 在模型列表、可用性检查、候选渠道选择三处按 Key 归属过滤；响应缓存键加入 `key.id` 防止跨用户命中；`/v1/models` 也只返回该 Key 可见渠道的模型。
+- **站内绑定 DeepSeek（我的 DeepSeek）**：`POST /api/me/deepseek/login`，支持 ① 邮箱+密码走 DeepSeek iOS 登录接口（`/api/v0/users/login`，随机 iOS 指纹）换 userToken，密码不落库；② 粘贴 userToken。绑定前用 `create_session` 轻量校验（识别 40003 INVALID_TOKEN），成功后自动创建/更新归属自己的 `deepseek-web` 渠道并预置 `deepseek-chat→web-deepseek-think`、`deepseek-reasoner→web-deepseek-pro` 映射；`/api/me/channels`、`/api/me/channels/{id}/test` 供用户查看/测试自己的渠道（配置里的 token 打码返回）。
+- **用户用量与日志**：`/api/me/usage`、`/api/me/logs` 只统计本人 Key。
+- **管理端补强**：`/admin/api/users` 列表 / 启停 / 删除；令牌与渠道输出带归属（`owner` / `owner_user_id`），创建/编辑渠道可指定归属用户。
+- **控制台改版（设计总师）**：`static/console.html` 取代旧 `admin.html`，`/` 与 `/admin` 均指向它；中性底 + 单一强调色 + 角色令牌、无重投影；登录/注册/管理员口令三合一入口；侧栏分区「概览 / 我的 DeepSeek / 令牌 / 请求日志 / 管理·渠道 / 管理·用户」；状态标签统一为中文语义 chip（正常 / 异常 ×N / 已停用 / 启用中 / 成功 / 失败 / 正常用户 / 已停用），模型统一为等宽 tag；补齐空状态、骨架加载、错误可重试、危险操作确认弹窗、Key 只显示一次横幅 + 一键复制、近 7 天用量柱状图、快速接入片段。
+
+### 变更
+- 说明：DeepSeek 网页端**没有扫码登录接口**，站内登录采用邮箱+密码（iOS 客户端登录接口）或粘贴 userToken；扫码方式不可用。
+- 管理员用 `admin.token` 登录的入口保留，管理 API 仍走 `X-Admin-Token`；普通用户走 Cookie 会话的新 `/api/*`。
+
+### 测试
+- 测试数 82 → 86：新增 `tests/test_v07_users.py`（4 个）覆盖注册/登录/退出、两个用户令牌与渠道隔离（模型列表 / 转发 / 令牌互不可见 / 停用即拒）、站内绑定 DeepSeek 创建自有渠道且重复绑定走更新、响应缓存不跨用户串号；`test_v05` 改为检查新控制台页面。
+
 ## v0.5.1 — 2026-12-30
 
 **修复 DeepSeek 网页版思考模式「只有思考、正文为空」的线上 bug**（真实账号首测暴露）。

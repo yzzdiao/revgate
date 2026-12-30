@@ -11,6 +11,7 @@ from revgate_core import (
     ApiKey,
     Channel,
     RequestLog,
+    User,
     adapter_info,
     get_adapter_class,
     hash_key,
@@ -58,6 +59,7 @@ def channel_out(c: Channel) -> dict:
         "fail_count": c.fail_count,
         "last_test_at": _iso(c.last_test_at),
         "last_error": c.last_error,
+        "owner_user_id": getattr(c, "owner_user_id", None),
         "created_at": _iso(c.created_at),
     }
 
@@ -66,6 +68,7 @@ def key_out(k: ApiKey) -> dict:
     return {
         "id": k.id,
         "name": k.name,
+        "user_id": getattr(k, "user_id", None),
         "key_preview": k.key_preview,
         "enabled": k.enabled,
         "request_count": k.request_count,
@@ -151,6 +154,7 @@ async def create_channel(request: Request, body: ChannelCreate) -> dict:
             max_concurrency=body.max_concurrency,
             enabled=body.enabled,
             healthy=True,
+            owner_user_id=body.owner_user_id,
         )
         s.add(ch)
         await s.commit()
@@ -183,6 +187,8 @@ async def update_channel(request: Request, channel_id: int, body: ChannelUpdate)
             ch.weight = body.weight
         if body.max_concurrency is not None:
             ch.max_concurrency = body.max_concurrency
+        if body.owner_user_id is not None:
+            ch.owner_user_id = body.owner_user_id or None
         if body.enabled is not None:
             ch.enabled = body.enabled
             if body.enabled:
@@ -219,7 +225,66 @@ async def list_keys(request: Request) -> dict:
     db = request.app.state.db
     async with db.session() as s:
         rows = (await s.execute(select(ApiKey).order_by(ApiKey.id.desc()))).scalars().all()
-    return {"items": [key_out(k) for k in rows]}
+        users = {u.id: u.username for u in (await s.execute(select(User))).scalars().all()}
+    items = []
+    for k in rows:
+        item = key_out(k)
+        item["owner"] = users.get(k.user_id, "系统") if k.user_id else "系统"
+        items.append(item)
+    return {"items": items}
+
+
+# ---------------------------------------------------------------- 用户（多用户管理）
+@router.get("/users", dependencies=[Depends(require_admin)])
+async def list_users(request: Request) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        users = (await s.execute(select(User).order_by(User.id))).scalars().all()
+        key_counts = dict(
+            (await s.execute(select(ApiKey.user_id, func.count(ApiKey.id)).group_by(ApiKey.user_id))).all()
+        )
+        chan_counts = dict(
+            (await s.execute(select(Channel.owner_user_id, func.count(Channel.id)).group_by(Channel.owner_user_id))).all()
+        )
+    return {
+        "items": [
+            {
+                "id": u.id,
+                "username": u.username,
+                "role": u.role,
+                "enabled": u.enabled,
+                "created_at": _iso(u.created_at),
+                "keys": int(key_counts.get(u.id, 0)),
+                "channels": int(chan_counts.get(u.id, 0)),
+            }
+            for u in users
+        ]
+    }
+
+
+@router.patch("/users/{user_id}", dependencies=[Depends(require_admin)])
+async def update_user(request: Request, user_id: int, body: dict) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        u = await s.get(User, user_id)
+        if u is None:
+            raise HTTPException(status_code=404, detail="user not found")
+        if "enabled" in body:
+            u.enabled = bool(body["enabled"])
+        await s.commit()
+        return {"ok": True, "id": u.id, "enabled": u.enabled}
+
+
+@router.delete("/users/{user_id}", dependencies=[Depends(require_admin)])
+async def delete_user(request: Request, user_id: int) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        u = await s.get(User, user_id)
+        if u is None:
+            raise HTTPException(status_code=404, detail="user not found")
+        await s.delete(u)
+        await s.commit()
+    return {"ok": True}
 
 
 @router.post("/keys", dependencies=[Depends(require_admin)])

@@ -1,4 +1,4 @@
-"""SQLAlchemy ORM 模型：渠道、API Key、请求日志。"""
+"""SQLAlchemy ORM 模型：用户、会话、渠道、API Key、请求日志。"""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -15,10 +15,33 @@ class Base(DeclarativeBase):
     pass
 
 
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    username: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(256), default="")
+    role: Mapped[str] = mapped_column(String(16), default="user")  # admin / user
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    user_id: Mapped[int] = mapped_column(Integer, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class Channel(Base):
     __tablename__ = "channels"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # 渠道归属：NULL = 系统共享渠道（所有用户的 Key 都可用）；非空 = 仅该用户可用（如用户自己登录的 DeepSeek）
+    owner_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     type: Mapped[str] = mapped_column(String(64))
     # JSON 字符串：渠道自身配置（会覆盖 config.yaml 里的 adapters.<type> 默认值）
@@ -49,6 +72,8 @@ class ApiKey(Base):
     __tablename__ = "api_keys"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # 令牌归属：NULL = 管理员创建的全局限额 Key（可访问全部渠道）；非空 = 该用户的 Key（只能用自己的渠道 + 系统共享渠道）
+    user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(64), default="")
     key_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     key_preview: Mapped[str] = mapped_column(String(64), default="")

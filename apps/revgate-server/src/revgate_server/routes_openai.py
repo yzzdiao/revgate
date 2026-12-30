@@ -107,7 +107,7 @@ def _replay_stream(cmpl_id: str, created: int, model: str, content: str, reasoni
 
 @router.get("/models")
 async def list_models(request: Request, key: ApiKey = Depends(require_api_key)) -> dict:
-    models = await request.app.state.service.list_models()
+    models = await request.app.state.service.list_models(key)
     return {
         "object": "list",
         "data": [{"id": m, "object": "model", "created": 0, "owned_by": "revgate"} for m in models],
@@ -134,7 +134,7 @@ async def chat_completions(request: Request, key: ApiKey = Depends(require_api_k
     # 带工具调用的请求不走缓存（结果依赖外部工具执行，缓存语义不成立）
     has_tools = bool(payload.get("tools") or payload.get("functions"))
     cache = getattr(request.app.state, "cache", None)
-    cache_key = make_cache_key(payload) if (cache is not None and not has_tools) else None
+    cache_key = f"{key.id}:{make_cache_key(payload)}" if (cache is not None and not has_tools) else None
     cached = cache.get(cache_key) if (cache is not None and cache_key) else None
 
     if cached is not None:
@@ -152,7 +152,7 @@ async def chat_completions(request: Request, key: ApiKey = Depends(require_api_k
         )
 
     try:
-        await service.ensure_model_available(req.model)
+        await service.ensure_model_available(req.model, key)
     except NoChannelError as e:
         raise openai_error(503, str(e), "service_unavailable", "no_channel") from e
 

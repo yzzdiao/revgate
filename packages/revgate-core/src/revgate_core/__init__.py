@@ -22,8 +22,16 @@ from .balancer import (
 from .cache import TTLCache, make_cache_key
 from .config import AppConfig, CacheConfig, DatabaseConfig, GatewayConfig, ServerConfig, WatchdogConfig, load_config
 from .db import Database
-from .models import ApiKey, Base, Channel, RequestLog
-from .security import hash_key, mask_key, new_api_key, safe_equals
+from .models import ApiKey, Base, Channel, RequestLog, User, UserSession
+from .security import (
+    hash_key,
+    hash_password,
+    mask_key,
+    new_api_key,
+    new_session_token,
+    safe_equals,
+    verify_password,
+)
 from .service import (
     AuthError,
     GatewayService,
@@ -59,6 +67,8 @@ __all__ = [
     "ServiceBusyError",
     "TTLCache",
     "UpstreamError",
+    "User",
+    "UserSession",
     "WatchdogConfig",
     "Watchdog",
     "adapter_info",
@@ -68,6 +78,7 @@ __all__ = [
     "channel_model_names",
     "get_adapter_class",
     "hash_key",
+    "hash_password",
     "list_adapters",
     "load_config",
     "load_plugins",
@@ -75,8 +86,10 @@ __all__ = [
     "mask_key",
     "merge_tool_call_fragments",
     "new_api_key",
+    "new_session_token",
     "register_adapter",
     "reload_adapters",
     "resolve_upstream_model",
     "safe_equals",
+    "verify_password",
 ]

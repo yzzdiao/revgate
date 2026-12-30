@@ -23,6 +23,7 @@ from revgate_core import (
 from .routes_admin import router as admin_router
 from .routes_anthropic import router as anthropic_router
 from .routes_openai import router as openai_router
+from .routes_user import router as user_router
 
 STATIC_DIR = Path(__file__).parent / "static"
 log = logging.getLogger("revgate.app")
@@ -63,7 +64,7 @@ def create_app(
                     pass
             await db.dispose()
 
-    app = FastAPI(title="RevGate", version="0.5.1", lifespan=lifespan)
+    app = FastAPI(title="RevGate", version="0.6.0", lifespan=lifespan)
     app.state.config = cfg
     app.state.db = db
     app.state.service = service
@@ -82,6 +83,7 @@ def create_app(
     app.include_router(openai_router)
     app.include_router(anthropic_router)
     app.include_router(admin_router)
+    app.include_router(user_router)
 
     @app.exception_handler(HTTPException)
     async def http_exc_handler(request: Request, exc: HTTPException):
@@ -92,11 +94,11 @@ def create_app(
 
     @app.get("/", include_in_schema=False)
     async def root():
-        return RedirectResponse("/admin")
+        return FileResponse(STATIC_DIR / "console.html", media_type="text/html; charset=utf-8")
 
     @app.get("/admin", include_in_schema=False)
     async def admin_page():
-        return FileResponse(STATIC_DIR / "admin.html", media_type="text/html; charset=utf-8")
+        return FileResponse(STATIC_DIR / "console.html", media_type="text/html; charset=utf-8")
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz():

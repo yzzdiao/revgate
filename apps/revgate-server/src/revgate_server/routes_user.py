@@ -1,0 +1,584 @@
+"""用户控制台 API：/api/*，账号密码登录（Cookie 会话），每人独立令牌 / 渠道 / DeepSeek 绑定 / 用量日志。
+
+隔离模型：
+- 用户注册后拥有自己的 API Key；用户的 Key 只能路由到「自己的渠道」+「系统共享渠道（owner_user_id 为空）」；
+- 用户自己的渠道（如自己登录的 DeepSeek 网页账号）对其他用户的 Key 不可见；
+- 日志 / 用量只统计自己的 Key。
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import random
+import secrets
+from datetime import timedelta
+from typing import Any
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from sqlalchemy import case, func, select
+
+from revgate_core import (
+    ApiKey,
+    Channel,
+    RequestLog,
+    User,
+    UserSession,
+    hash_key,
+    hash_password,
+    mask_key,
+    new_api_key,
+    new_session_token,
+    verify_password,
+)
+from revgate_core.models import utcnow
+
+from .schemas import KeyCreate, KeyUpdate
+
+router = APIRouter(prefix="/api")
+
+COOKIE_NAME = "revgate_session"
+SESSION_DAYS = 30
+
+# ---------------------------------------------------------------------------
+# 账号 / 会话
+# ---------------------------------------------------------------------------
+
+
+def _cookie_secure(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return proto == "https" or request.url.scheme == "https"
+
+
+def _set_session_cookie(resp: Response, request: Request, token: str) -> None:
+    resp.set_cookie(
+        COOKIE_NAME,
+        token,
+        max_age=SESSION_DAYS * 86400,
+        httponly=True,
+        samesite="lax",
+        secure=_cookie_secure(request),
+        path="/",
+    )
+
+
+async def get_current_user(request: Request) -> User:
+    raw = request.cookies.get(COOKIE_NAME) or ""
+    if not raw:
+        raise HTTPException(status_code=401, detail="未登录")
+    db = request.app.state.db
+    async with db.session() as s:
+        sess = (
+            await s.execute(select(UserSession).where(UserSession.token_hash == hash_key(raw)))
+        ).scalar_one_or_none()
+        if sess is None:
+            raise HTTPException(status_code=401, detail="未登录或登录已过期")
+        exp = sess.expires_at
+        if exp.tzinfo is None:
+            from datetime import timezone
+
+            exp = exp.replace(tzinfo=timezone.utc)
+        if exp < utcnow():
+            raise HTTPException(status_code=401, detail="登录已过期，请重新登录")
+        user = await s.get(User, sess.user_id)
+        if user is None or not user.enabled:
+            raise HTTPException(status_code=403, detail="账号已停用")
+        return user
+
+
+async def _issue_session(request: Request, resp: Response, user: User) -> None:
+    raw = new_session_token()
+    db = request.app.state.db
+    async with db.session() as s:
+        s.add(
+            UserSession(
+                token_hash=hash_key(raw),
+                user_id=user.id,
+                expires_at=utcnow() + timedelta(days=SESSION_DAYS),
+            )
+        )
+        await s.commit()
+    _set_session_cookie(resp, request, raw)
+
+
+@router.post("/auth/register")
+async def register(request: Request, response: Response, body: dict) -> dict:
+    username = str(body.get("username") or "").strip()
+    password = str(body.get("password") or "")
+    if not (3 <= len(username) <= 32):
+        raise HTTPException(status_code=400, detail="用户名长度需 3-32 位")
+    if any(c in username for c in " /\\:@?#"):
+        raise HTTPException(status_code=400, detail="用户名不能包含空格或特殊字符")
+    if len(password) < 8:
+        raise HTTPException(status_code=400, detail="密码至少 8 位")
+    db = request.app.state.db
+    async with db.session() as s:
+        exists = (await s.execute(select(User).where(User.username == username))).scalar_one_or_none()
+        if exists is not None:
+            raise HTTPException(status_code=400, detail="用户名已被占用")
+        user = User(username=username, password_hash=hash_password(password), role="user", enabled=True)
+        s.add(user)
+        await s.commit()
+        await s.refresh(user)
+    await _issue_session(request, response, user)
+    return {"ok": True, "username": user.username}
+
+
+@router.post("/auth/login")
+async def login(request: Request, response: Response, body: dict) -> dict:
+    username = str(body.get("username") or "").strip()
+    password = str(body.get("password") or "")
+    db = request.app.state.db
+    async with db.session() as s:
+        user = (await s.execute(select(User).where(User.username == username))).scalar_one_or_none()
+    if user is None or not verify_password(password, user.password_hash):
+        raise HTTPException(status_code=401, detail="用户名或密码错误")
+    if not user.enabled:
+        raise HTTPException(status_code=403, detail="账号已停用，请联系管理员")
+    await _issue_session(request, response, user)
+    return {"ok": True, "username": user.username, "role": user.role}
+
+
+@router.post("/auth/logout")
+async def logout(request: Request, response: Response) -> dict:
+    raw = request.cookies.get(COOKIE_NAME) or ""
+    if raw:
+        db = request.app.state.db
+        async with db.session() as s:
+            sess = (
+                await s.execute(select(UserSession).where(UserSession.token_hash == hash_key(raw)))
+            ).scalar_one_or_none()
+            if sess is not None:
+                await s.delete(sess)
+                await s.commit()
+    response.delete_cookie(COOKIE_NAME, path="/")
+    return {"ok": True}
+
+
+@router.get("/me")
+async def me(request: Request, user: User = Depends(get_current_user)) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        keys = (await s.execute(select(func.count(ApiKey.id)).where(ApiKey.user_id == user.id))).scalar_one()
+        channels = (await s.execute(select(func.count(Channel.id)).where(Channel.owner_user_id == user.id))).scalar_one()
+    return {
+        "id": user.id,
+        "username": user.username,
+        "role": user.role,
+        "keys": int(keys or 0),
+        "channels": int(channels or 0),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 用户自己的 API Key
+# ---------------------------------------------------------------------------
+
+
+def _user_key_out(k: ApiKey) -> dict:
+    return {
+        "id": k.id,
+        "name": k.name,
+        "key_preview": k.key_preview,
+        "enabled": k.enabled,
+        "request_count": k.request_count,
+        "quota_tokens": k.quota_tokens,
+        "used_tokens": k.used_tokens,
+        "rpm_limit": k.rpm_limit,
+        "last_used_at": k.last_used_at.isoformat() if k.last_used_at else None,
+        "created_at": k.created_at.isoformat() if k.created_at else None,
+    }
+
+
+@router.get("/me/keys")
+async def list_my_keys(request: Request, user: User = Depends(get_current_user)) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        rows = (
+            await s.execute(select(ApiKey).where(ApiKey.user_id == user.id).order_by(ApiKey.id.desc()))
+        ).scalars().all()
+    return {"items": [_user_key_out(k) for k in rows]}
+
+
+@router.post("/me/keys")
+async def create_my_key(request: Request, body: KeyCreate, user: User = Depends(get_current_user)) -> dict:
+    raw = new_api_key()
+    db = request.app.state.db
+    async with db.session() as s:
+        k = ApiKey(
+            name=body.name or f"{user.username}-key",
+            user_id=user.id,
+            key_hash=hash_key(raw),
+            key_preview=mask_key(raw),
+            quota_tokens=body.quota_tokens,
+            rpm_limit=body.rpm_limit,
+        )
+        s.add(k)
+        await s.commit()
+        await s.refresh(k)
+        out = _user_key_out(k)
+    out["key"] = raw
+    return out
+
+
+@router.patch("/me/keys/{key_id}")
+async def update_my_key(request: Request, key_id: int, body: KeyUpdate, user: User = Depends(get_current_user)) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        k = await s.get(ApiKey, key_id)
+        if k is None or k.user_id != user.id:
+            raise HTTPException(status_code=404, detail="令牌不存在")
+        if body.name is not None:
+            k.name = body.name
+        if body.enabled is not None:
+            k.enabled = body.enabled
+        if body.quota_tokens is not None:
+            k.quota_tokens = body.quota_tokens
+        if body.rpm_limit is not None:
+            k.rpm_limit = body.rpm_limit
+        await s.commit()
+        await s.refresh(k)
+        return _user_key_out(k)
+
+
+@router.delete("/me/keys/{key_id}")
+async def delete_my_key(request: Request, key_id: int, user: User = Depends(get_current_user)) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        k = await s.get(ApiKey, key_id)
+        if k is None or k.user_id != user.id:
+            raise HTTPException(status_code=404, detail="令牌不存在")
+        await s.delete(k)
+        await s.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# 我的渠道（自己绑定的 DeepSeek）
+# ---------------------------------------------------------------------------
+
+DEEPSEEK_WEB_DEFAULT_MODELS = [
+    "web-deepseek",
+    "web-deepseek-think",
+    "web-deepseek-search",
+    "web-deepseek-search-think",
+    "web-deepseek-pro",
+]
+DEEPSEEK_WEB_DEFAULT_MAPPING = {
+    "deepseek-chat": "web-deepseek-think",
+    "deepseek-reasoner": "web-deepseek-pro",
+}
+
+_IOS_UAS = [
+    "DeepSeek/2 CFNetwork/1568.100.1 Darwin/24.0.0",
+    "DeepSeek/2.1 CFNetwork/1568.100.1 Darwin/24.0.0",
+    "DeepSeek/2 CFNetwork/1490.0.4 Darwin/23.4.0",
+    "DeepSeek/2.0 CFNetwork/1568.100.1 Darwin/24.1.0",
+]
+_IOS_VERSIONS = ["2.0.4", "2.0.2", "2.1.0", "2.0.1", "1.10.1"]
+
+
+def _ios_headers() -> dict[str, str]:
+    return {
+        "accept": "application/json",
+        "content-type": "application/json",
+        "user-agent": random.choice(_IOS_UAS),
+        "x-client-bundle-id": "com.deepseek.chat",
+        "x-client-locale": "zh_CN",
+        "x-client-platform": "ios",
+        "x-client-timezone-offset": random.choice(["28800", "3600", "0", "7200", "32400"]),
+        "x-client-version": random.choice(_IOS_VERSIONS),
+        "x-rangers-id": str(random.randint(10**18, 10**19 - 1)),
+    }
+
+
+async def deepseek_password_login(email: str, password: str) -> str:
+    """用 DeepSeek 账号邮箱+密码换 userToken（走 iOS 客户端登录接口，绕开网页 WAF）。"""
+    payload = {
+        "email": email,
+        "password": password,
+        "device_id": base64.b64encode(os.urandom(32)).decode(),
+        "os": "ios",
+        "mobile": "",
+        "area_code": "",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            r = await client.post(
+                "https://chat.deepseek.com/api/v0/users/login", json=payload, headers=_ios_headers()
+            )
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"连接 DeepSeek 登录接口失败: {e}") from e
+    if r.status_code == 202 and r.headers.get("x-amzn-waf-action"):
+        raise HTTPException(status_code=502, detail="DeepSeek 登录被 AWS WAF 拦截，请改用「粘贴 userToken」方式绑定")
+    try:
+        data = r.json()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"DeepSeek 登录返回非 JSON（HTTP {r.status_code}）") from e
+    block = data.get("data") or {}
+    biz = block.get("biz_data") or {}
+    token = ((biz.get("user") or {}).get("token")) or ""
+    if r.status_code != 200 or data.get("code", 0) != 0 or block.get("biz_code", 0) != 0 or not token:
+        msg = block.get("biz_msg") or data.get("msg") or f"HTTP {r.status_code}"
+        raise HTTPException(status_code=400, detail=f"DeepSeek 登录失败: {msg}")
+    return token
+
+
+async def deepseek_validate_token(token: str) -> str | None:
+    """用 create_session 轻量校验 token 是否有效；返回错误文本（None=有效/无法确认）。"""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "x-client-platform": "web",
+        "x-client-version": "2.2.0",
+        "x-client-locale": "zh_CN",
+        "x-client-bundle-id": "com.deepseek.chat",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            r = await client.post(
+                "https://chat.deepseek.com/api/v0/chat_session/create", json={}, headers=headers
+            )
+        data = r.json()
+    except Exception:  # noqa: BLE001 —— 校验接口异常不阻塞绑定
+        return None
+    code = data.get("code", 0)
+    if code == 40003:
+        return "userToken 无效或已失效（INVALID_TOKEN），请重新登录获取"
+    return None
+
+
+def _public_channel(c: Channel) -> dict:
+    try:
+        cfg = json.loads(c.config or "{}")
+    except ValueError:
+        cfg = {}
+    if cfg.get("user_token"):
+        t = str(cfg["user_token"])
+        cfg["user_token"] = t[:10] + "..." + t[-4:] if len(t) > 16 else "***"
+    return {
+        "id": c.id,
+        "name": c.name,
+        "type": c.type,
+        "config": cfg,
+        "models": json.loads(c.models or "[]"),
+        "model_mapping": json.loads(c.model_mapping or "{}"),
+        "enabled": c.enabled,
+        "healthy": c.healthy,
+        "fail_count": c.fail_count,
+        "last_error": c.last_error,
+        "created_at": c.created_at.isoformat() if c.created_at else None,
+    }
+
+
+@router.get("/me/channels")
+async def list_my_channels(request: Request, user: User = Depends(get_current_user)) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        rows = (
+            await s.execute(
+                select(Channel).where(Channel.owner_user_id == user.id).order_by(Channel.id)
+            )
+        ).scalars().all()
+    return {"items": [_public_channel(c) for c in rows]}
+
+
+@router.post("/me/deepseek/login")
+async def bind_deepseek(request: Request, body: dict, user: User = Depends(get_current_user)) -> dict:
+    """绑定自己的 DeepSeek 网页账号：邮箱+密码登录换 userToken，或直接粘贴 userToken。
+
+    绑定成功后自动创建 / 更新一条归属自己的 deepseek-web 渠道。
+    """
+    email = str(body.get("email") or "").strip()
+    password = str(body.get("password") or "")
+    pasted = str(body.get("user_token") or "").strip()
+    method = "password"
+    if pasted:
+        token = pasted
+        method = "token"
+    else:
+        if not email or not password:
+            raise HTTPException(status_code=400, detail="请填写 DeepSeek 账号邮箱和密码，或粘贴 userToken")
+        token = await deepseek_password_login(email, password)
+
+    err = await deepseek_validate_token(token)
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+
+    cfg_app = request.app.state.config
+    pow_wasm = (cfg_app.adapter_defaults("deepseek-web").get("pow_wasm")) or "/app/data/sha3_wasm_bg.wasm"
+    channel_config = {
+        "user_token": token,
+        "pow_wasm": pow_wasm,
+        "base_url": "https://chat.deepseek.com",
+        "models": DEEPSEEK_WEB_DEFAULT_MODELS,
+        "max_cached_sessions": 8,
+        "timeout": 600,
+    }
+    db = request.app.state.db
+    async with db.session() as s:
+        ch = (
+            await s.execute(
+                select(Channel)
+                .where(Channel.owner_user_id == user.id, Channel.type == "deepseek-web")
+                .order_by(Channel.id)
+            )
+        ).scalars().first()
+        if ch is None:
+            name = f"deepseek-{user.username}"[:64]
+            exists = (await s.execute(select(Channel).where(Channel.name == name))).scalar_one_or_none()
+            if exists is not None:
+                name = f"{name}-{secrets.token_hex(2)}"[:64]
+            ch = Channel(
+                name=name,
+                type="deepseek-web",
+                owner_user_id=user.id,
+                config=json.dumps(channel_config, ensure_ascii=False),
+                models=json.dumps(DEEPSEEK_WEB_DEFAULT_MODELS, ensure_ascii=False),
+                model_mapping=json.dumps(DEEPSEEK_WEB_DEFAULT_MAPPING, ensure_ascii=False),
+                priority=10,
+                weight=1,
+                enabled=True,
+                healthy=True,
+            )
+            s.add(ch)
+        else:
+            ch.config = json.dumps(channel_config, ensure_ascii=False)
+            ch.enabled = True
+            ch.healthy = True
+            ch.fail_count = 0
+            ch.last_error = None
+            if not json.loads(ch.models or "[]"):
+                ch.models = json.dumps(DEEPSEEK_WEB_DEFAULT_MODELS, ensure_ascii=False)
+        await s.commit()
+        await s.refresh(ch)
+        out = _public_channel(ch)
+    return {"ok": True, "method": method, "channel": out}
+
+
+@router.post("/me/channels/{channel_id}/test")
+async def test_my_channel(request: Request, channel_id: int, user: User = Depends(get_current_user)) -> dict:
+    db = request.app.state.db
+    async with db.session() as s:
+        ch = await s.get(Channel, channel_id)
+        if ch is None or ch.owner_user_id != user.id:
+            raise HTTPException(status_code=404, detail="渠道不存在")
+    ok, message = await request.app.state.watchdog.check_channel(channel_id)
+    return {"ok": ok, "message": message}
+
+
+# ---------------------------------------------------------------------------
+# 我的日志 / 用量（只看自己的 Key）
+# ---------------------------------------------------------------------------
+
+
+async def _my_key_ids(request: Request, user: User) -> list[int]:
+    db = request.app.state.db
+    async with db.session() as s:
+        rows = (await s.execute(select(ApiKey.id).where(ApiKey.user_id == user.id))).scalars().all()
+    return list(rows)
+
+
+@router.get("/me/logs")
+async def my_logs(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+    user: User = Depends(get_current_user),
+) -> dict:
+    ids = await _my_key_ids(request, user)
+    if not ids:
+        return {"items": []}
+    db = request.app.state.db
+    async with db.session() as s:
+        rows = (
+            await s.execute(
+                select(RequestLog).where(RequestLog.key_id.in_(ids)).order_by(RequestLog.id.desc()).limit(limit)
+            )
+        ).scalars().all()
+    return {
+        "items": [
+            {
+                "id": r.id,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "key_name": r.key_name,
+                "channel_name": r.channel_name,
+                "model": r.model,
+                "stream": r.stream,
+                "status": r.status,
+                "latency_ms": r.latency_ms,
+                "total_tokens": r.total_tokens,
+                "error": r.error,
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.get("/me/usage")
+async def my_usage(
+    request: Request,
+    days: int = Query(default=7, ge=1, le=90),
+    user: User = Depends(get_current_user),
+) -> dict:
+    ids = await _my_key_ids(request, user)
+    since = utcnow() - timedelta(days=days)
+    empty = {"days": [], "by_key": [], "totals": {"requests": 0, "errors": 0, "tokens": 0}}
+    if not ids:
+        return empty
+    db = request.app.state.db
+    async with db.session() as s:
+        day_rows = (
+            await s.execute(
+                select(
+                    func.date(RequestLog.created_at).label("day"),
+                    func.count(RequestLog.id).label("requests"),
+                    func.sum(case((RequestLog.status == "error", 1), else_=0)).label("errors"),
+                    func.sum(RequestLog.total_tokens).label("total_tokens"),
+                )
+                .where(RequestLog.key_id.in_(ids), RequestLog.created_at >= since)
+                .group_by(func.date(RequestLog.created_at))
+                .order_by(func.date(RequestLog.created_at))
+            )
+        ).all()
+        by_key = (
+            await s.execute(
+                select(
+                    RequestLog.key_name,
+                    func.count(RequestLog.id).label("requests"),
+                    func.sum(RequestLog.total_tokens).label("total_tokens"),
+                )
+                .where(RequestLog.key_id.in_(ids), RequestLog.created_at >= since)
+                .group_by(RequestLog.key_name)
+                .order_by(func.sum(RequestLog.total_tokens).desc())
+            )
+        ).all()
+        tot = (
+            await s.execute(
+                select(
+                    func.count(RequestLog.id),
+                    func.sum(case((RequestLog.status == "error", 1), else_=0)),
+                    func.sum(RequestLog.total_tokens),
+                ).where(RequestLog.key_id.in_(ids))
+            )
+        ).one()
+    return {
+        "days": [
+            {
+                "date": str(r.day),
+                "requests": int(r.requests or 0),
+                "errors": int(r.errors or 0),
+                "total_tokens": int(r.total_tokens or 0),
+            }
+            for r in day_rows
+        ],
+        "by_key": [
+            {"key_name": r.key_name, "requests": int(r.requests or 0), "total_tokens": int(r.total_tokens or 0)}
+            for r in by_key
+        ],
+        "totals": {
+            "requests": int(tot[0] or 0),
+            "errors": int(tot[1] or 0),
+            "tokens": int(tot[2] or 0),
+        },
+    }

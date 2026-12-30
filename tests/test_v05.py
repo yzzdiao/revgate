@@ -92,9 +92,9 @@ def test_patch_channel_config_resets_health(client, admin_headers, make_channel,
     assert body["model_mapping"] == {"deepseek-chat": "fail-m"}
 
 
-def test_admin_html_has_channel_edit_ui():
-    html = (Path(__file__).resolve().parent.parent / "apps/revgate-server/src/revgate_server/static/admin.html").read_text(encoding="utf-8")
-    for marker in ("function editChannel(", "function cancelEdit(", "保存修改", "取消编辑", "chCancelBtn"):
+def test_console_html_has_channel_edit_and_user_ui():
+    html = (Path(__file__).resolve().parent.parent / "apps/revgate-server/src/revgate_server/static/console.html").read_text(encoding="utf-8")
+    for marker in ("function editChannel(", "function cancelChannelEdit(", "保存修改", "取消编辑", "chCancelBtn", "我的 DeepSeek", "登录并绑定"):
         assert marker in html, marker
 
 

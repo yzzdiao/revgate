@@ -1,0 +1,144 @@
+"""v0.6 多用户：注册登录、令牌/渠道隔离、站内绑定 DeepSeek、管理端用户列表。"""
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+
+
+def _register(c: TestClient, username: str, password: str = "password123") -> dict:
+    r = c.post("/api/auth/register", json={"username": username, "password": password})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_register_login_logout_and_me(client):
+    _register(client, "alice")
+    me = client.get("/api/me")
+    assert me.status_code == 200 and me.json()["username"] == "alice" and me.json()["role"] == "user"
+    # 重名拒绝
+    r2 = TestClient(client.app).post("/api/auth/register", json={"username": "alice", "password": "password123"})
+    assert r2.status_code == 400
+    # 退出后未登录
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.get("/api/me").status_code == 401
+    # 密码错误拒绝
+    bad = client.post("/api/auth/login", json={"username": "alice", "password": "wrong-pass"})
+    assert bad.status_code == 401
+    ok = client.post("/api/auth/login", json={"username": "alice", "password": "password123"})
+    assert ok.status_code == 200
+
+
+def test_keys_and_channels_are_isolated_per_user(app, client, admin_headers):
+    c1 = client
+    _register(c1, "alice")
+    c2 = TestClient(app)
+    _register(c2, "bob")
+
+    a = c1.post("/api/me/keys", json={"name": "alice-key"}).json()
+    b = c2.post("/api/me/keys", json={"name": "bob-key"}).json()
+    a_key, b_key = a["key"], b["key"]
+
+    # 管理员给 alice 建一个归属渠道，再建一个系统共享渠道
+    alice_id = c1.get("/api/me").json()["id"]
+    r = c1.post(
+        "/admin/api/channels",
+        headers=admin_headers,
+        json={"name": "alice-only", "type": "mock-echo", "models": ["alice-model"], "owner_user_id": alice_id},
+    )
+    assert r.status_code == 200, r.text
+    ch = r.json()
+    assert ch["owner_user_id"] == alice_id
+    r = c1.post("/admin/api/channels", headers=admin_headers, json={"name": "shared", "type": "mock-echo", "models": ["shared-model"]})
+    assert r.status_code == 200
+
+    # 模型可见性：alice 看得到自己的 + 共享的；bob 只看得到共享的
+    h1 = {"Authorization": f"Bearer {a_key}"}
+    h2 = {"Authorization": f"Bearer {b_key}"}
+    models_a = {m["id"] for m in c1.get("/v1/models", headers=h1).json()["data"]}
+    models_b = {m["id"] for m in c2.get("/v1/models", headers=h2).json()["data"]}
+    assert "alice-model" in models_a and "shared-model" in models_a
+    assert "alice-model" not in models_b and "shared-model" in models_b
+
+    # 转发：bob 不能路由到 alice 的渠道；alice 可以；共享渠道两人都能用
+    def chat(c, h, model):
+        return c.post("/v1/chat/completions", headers=h, json={"model": model, "messages": [{"role": "user", "content": "hi"}]})
+
+    assert chat(c2, h2, "alice-model").status_code == 503
+    assert chat(c1, h1, "alice-model").status_code == 200
+    assert chat(c2, h2, "shared-model").status_code == 200
+
+    # 令牌互不可见 / 不可改
+    assert [k["name"] for k in c2.get("/api/me/keys").json()["items"]] == ["bob-key"]
+    assert c2.patch(f"/api/me/keys/{a['id']}", json={"enabled": False}).status_code == 404
+    assert c2.delete(f"/api/me/keys/{a['id']}").status_code == 404
+
+    # 管理端：用户列表 + 令牌归属
+    users = c1.get("/admin/api/users", headers=admin_headers).json()["items"]
+    assert {u["username"] for u in users} >= {"alice", "bob"}
+    owners = {k["owner"] for k in c1.get("/admin/api/keys", headers=admin_headers).json()["items"]}
+    assert {"alice", "bob"} <= owners
+    # 停用 bob 后其会话被拒
+    bob_id = c2.get("/api/me").json()["id"]
+    assert c1.patch(f"/admin/api/users/{bob_id}", headers=admin_headers, json={"enabled": False}).status_code == 200
+    assert c2.get("/api/me").status_code == 403
+
+
+def test_bind_deepseek_with_pasted_token_creates_owned_channel(app, client, admin_headers, monkeypatch):
+    from revgate_server import routes_user
+
+    async def _ok_token(token: str):
+        return None if token == "good-token" else "userToken 无效或已失效"
+
+    async def _pw_login(email: str, password: str):
+        assert email == "me@example.com" and password == "secret-pass"
+        return "good-token"
+
+    monkeypatch.setattr(routes_user, "deepseek_validate_token", _ok_token)
+    monkeypatch.setattr(routes_user, "deepseek_password_login", _pw_login)
+
+    _register(client, "carol")
+    # 无效 token 拒绝
+    bad = client.post("/api/me/deepseek/login", json={"user_token": "bad-token"})
+    assert bad.status_code == 400
+    # 邮箱密码绑定
+    ok = client.post("/api/me/deepseek/login", json={"email": "me@example.com", "password": "secret-pass"})
+    assert ok.status_code == 200, ok.text
+    ch = ok.json()["channel"]
+    assert ch["name"] == "deepseek-carol" and ch["type"] == "deepseek-web"
+    assert ch["model_mapping"]["deepseek-chat"] == "web-deepseek-think"
+    assert ch["config"]["user_token"] != "good-token"  # 返回给前端时打码
+    assert ch["config"]["pow_wasm"] == "/app/data/sha3_wasm_bg.wasm"
+
+    # 渠道确实归属 carol，且只有一条（重复绑定走更新）
+    chans = client.get("/api/me/channels").json()["items"]
+    assert len(chans) == 1
+    again = client.post("/api/me/deepseek/login", json={"user_token": "good-token"})
+    assert again.status_code == 200
+    assert len(client.get("/api/me/channels").json()["items"]) == 1
+
+    # carol 的令牌能看到的模型包含 deepseek-chat（映射键）
+    key = client.post("/api/me/keys", json={"name": "carol-key"}).json()["key"]
+    models = {m["id"] for m in client.get("/v1/models", headers={"Authorization": f"Bearer {key}"}).json()["data"]}
+    assert "deepseek-chat" in models and "web-deepseek-think" in models
+
+    # 另一个用户看不到这个渠道
+    c2 = TestClient(app)
+    _register(c2, "dave")
+    key2 = c2.post("/api/me/keys", json={"name": "dave-key"}).json()["key"]
+    models2 = {m["id"] for m in c2.get("/v1/models", headers={"Authorization": f"Bearer {key2}"}).json()["data"]}
+    assert "deepseek-chat" not in models2
+
+
+def test_cached_response_not_leaked_across_keys(app, client, admin_headers):
+    """同样的提问，两个用户的 Key 不能命中对方的响应缓存。"""
+    c1 = client
+    _register(c1, "erin")
+    c2 = TestClient(app)
+    _register(c2, "frank")
+    c1.post("/admin/api/channels", headers=admin_headers, json={"name": "shared-a", "type": "mock-echo", "models": ["m-cache"]})
+    k1 = c1.post("/api/me/keys", json={"name": "e"}).json()["key"]
+    k2 = c2.post("/api/me/keys", json={"name": "f"}).json()["key"]
+    payload = {"model": "m-cache", "messages": [{"role": "user", "content": "same question"}]}
+    r1 = c1.post("/v1/chat/completions", headers={"Authorization": f"Bearer {k1}"}, json=payload)
+    assert r1.status_code == 200 and r1.headers.get("x-revgate-cache") != "hit"
+    r2 = c2.post("/v1/chat/completions", headers={"Authorization": f"Bearer {k2}"}, json=payload)
+    assert r2.status_code == 200 and r2.headers.get("x-revgate-cache") != "hit"

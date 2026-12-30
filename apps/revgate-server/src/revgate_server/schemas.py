@@ -17,6 +17,8 @@ class ChannelCreate(BaseModel):
     weight: int = Field(default=1, ge=1)
     max_concurrency: int = Field(default=0, ge=0)
     enabled: bool = True
+    # 渠道归属用户 id；不填 = 系统共享渠道（所有用户的 Key 都可用）
+    owner_user_id: int | None = None
 
 
 class ChannelUpdate(BaseModel):
@@ -28,6 +30,7 @@ class ChannelUpdate(BaseModel):
     weight: int | None = Field(default=None, ge=1)
     max_concurrency: int | None = Field(default=None, ge=0)
     enabled: bool | None = None
+    owner_user_id: int | None = None
 
 
 class KeyCreate(BaseModel):

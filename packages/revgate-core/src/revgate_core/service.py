@@ -136,21 +136,41 @@ class GatewayService:
             return False
         return True
 
+    # ---------------- 多用户隔离 ----------------
+    @staticmethod
+    def _channel_allowed(channel: Channel, key: ApiKey | None) -> bool:
+        """渠道可见性：系统共享渠道（owner 为空）所有人可用；
+        用户自有渠道（owner 非空）只有属主自己的 Key 可用；
+        管理员创建的全局限额 Key（key.user_id 为空）不受限，可访问全部渠道。
+        """
+        owner = getattr(channel, "owner_user_id", None)
+        if owner is None:
+            return True
+        if key is None:
+            return False
+        key_owner = getattr(key, "user_id", None)
+        if key_owner is None:
+            return True
+        return owner == key_owner
+
     # ---------------- 模型列表 ----------------
-    async def list_models(self) -> list[str]:
+    async def list_models(self, key: ApiKey | None = None) -> list[str]:
         async with self.db.session() as s:
             channels = (await s.execute(select(Channel).where(Channel.enabled == True))).scalars().all()  # noqa: E712
         models: set[str] = set()
         for c in channels:
-            if c.healthy:
+            if c.healthy and self._channel_allowed(c, key):
                 models.update(channel_model_names(c))
         return sorted(models)
 
-    async def ensure_model_available(self, model: str) -> None:
+    async def ensure_model_available(self, model: str, key: ApiKey | None = None) -> None:
         """在开始流式响应前先确认存在可用渠道，避免 200 之后才发现无渠道。"""
         async with self.db.session() as s:
             channels = (await s.execute(select(Channel).where(Channel.enabled == True))).scalars().all()  # noqa: E712
-        if not any(c.healthy and channel_accepts_model(c, model) for c in channels):
+        if not any(
+            c.healthy and self._channel_allowed(c, key) and channel_accepts_model(c, model)
+            for c in channels
+        ):
             raise NoChannelError(f"没有可用渠道支持模型 {model}")
 
     # ---------------- 转发 ----------------
@@ -163,6 +183,8 @@ class GatewayService:
         """
         async with self.db.session() as s:
             channels = (await s.execute(select(Channel).where(Channel.enabled == True))).scalars().all()  # noqa: E712
+        # 多用户隔离：只在该 Key 可见的渠道里选（系统共享渠道 + 属主自己的渠道）
+        channels = [c for c in channels if self._channel_allowed(c, key)]
 
         # 带 tools/functions 的请求要求渠道适配器声明 function_call_supported=True
         needs_functions = bool(req.extra.get("tools") or req.extra.get("functions"))

@@ -468,7 +468,7 @@ async def messages(request: Request, key: ApiKey = Depends(require_api_key)):
 
     has_tools = bool(req.extra.get("tools"))
     cache = getattr(request.app.state, "cache", None)
-    cache_key = make_cache_key(payload) if (cache is not None and not has_tools) else None
+    cache_key = f"{key.id}:{make_cache_key(payload)}" if (cache is not None and not has_tools) else None
     cached = cache.get(cache_key) if (cache is not None and cache_key) else None
 
     if cached is not None:
@@ -487,7 +487,7 @@ async def messages(request: Request, key: ApiKey = Depends(require_api_key)):
         return JSONResponse(_message_body(msg_id, model, content, cached.get("reasoning", ""), None, finish_reason, usage), headers=headers)
 
     try:
-        await service.ensure_model_available(req.model)
+        await service.ensure_model_available(req.model, key)
     except NoChannelError as e:
         raise anthropic_error(503, str(e), "overloaded_error") from e
 
