@@ -11,6 +11,7 @@ import base64
 import json
 import os
 import random
+import re
 import secrets
 import time
 from datetime import timedelta
@@ -18,7 +19,7 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, or_, select
 
 from revgate_core import (
     ApiKey,
@@ -41,15 +42,37 @@ router = APIRouter(prefix="/api")
 
 COOKIE_NAME = "revgate_session"
 SESSION_DAYS = 30
+SESSION_TOUCH_SECONDS = 300
+CAPTCHA_TTL_SECONDS = 300
+LOGIN_FAIL_WINDOW = 600
+LOGIN_FAIL_LIMIT = 5
 
-# ---------------------------------------------------------------------------
-# 账号 / 会话
-# ---------------------------------------------------------------------------
+_CAPTCHAS: dict[str, tuple[str, float]] = {}
+_LOGIN_FAILS: dict[str, list[float]] = {}
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_CAPTCHA_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def _iso(dt) -> str | None:
+    return dt.isoformat() if dt else None
+
+
+def _as_utc(dt):
+    from datetime import timezone
+
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 def _cookie_secure(request: Request) -> bool:
     proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
     return proto == "https" or request.url.scheme == "https"
+
+
+def _client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for") or ""
+    if xff:
+        return xff.split(",")[0].strip()[:64]
+    return (request.client.host if request.client else "")[:64]
 
 
 def _set_session_cookie(resp: Response, request: Request, token: str) -> None:
@@ -64,6 +87,90 @@ def _set_session_cookie(resp: Response, request: Request, token: str) -> None:
     )
 
 
+# ---------------------------------------------------------------- 图形验证码
+def _purge_captchas() -> None:
+    now = time.time()
+    for k in [k for k, (_, exp) in _CAPTCHAS.items() if exp < now]:
+        _CAPTCHAS.pop(k, None)
+
+
+def _new_captcha() -> dict:
+    _purge_captchas()
+    code = "".join(secrets.choice(_CAPTCHA_ALPHABET) for _ in range(4))
+    cid = secrets.token_urlsafe(18)
+    _CAPTCHAS[cid] = (code, time.time() + CAPTCHA_TTL_SECONDS)
+    if len(_CAPTCHAS) > 5000:
+        # 极端情况兜底，丢掉最旧的一半，防止内存无限增长
+        for k in list(_CAPTCHAS)[:2500]:
+            _CAPTCHAS.pop(k, None)
+    colors = ["#1d4ed8", "#0f766e", "#7c3aed", "#b45309", "#be123c", "#0369a1"]
+    parts = [
+        '<svg xmlns="http://www.w3.org/2000/svg" width="128" height="44" viewBox="0 0 128 44">',
+        '<rect width="128" height="44" rx="8" fill="#f8fafc"/>',
+    ]
+    for _ in range(5):
+        x1, y1 = random.randint(0, 128), random.randint(0, 44)
+        x2, y2 = random.randint(0, 128), random.randint(0, 44)
+        parts.append(
+            f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="#cbd5e1" stroke-width="1" opacity="0.7"/>'
+        )
+    for i, ch in enumerate(code):
+        x = 14 + i * 28 + random.randint(-2, 2)
+        y = 30 + random.randint(-3, 3)
+        rot = random.randint(-16, 16)
+        parts.append(
+            f'<text x="{x}" y="{y}" font-family="Arial,Helvetica,sans-serif" font-size="24" font-weight="700" '
+            f'fill="{random.choice(colors)}" transform="rotate({rot} {x} {y})">{ch}</text>'
+        )
+    parts.append(
+        '<circle cx="12" cy="8" r="1.5" fill="#94a3b8"/><circle cx="112" cy="34" r="1.5" fill="#94a3b8"/>'
+    )
+    parts.append("</svg>")
+    svg = "".join(parts)
+    image = "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii")
+    return {"id": cid, "image": image, "expires_in": CAPTCHA_TTL_SECONDS}
+
+
+def _verify_captcha(captcha_id: str, captcha_code: str) -> bool:
+    cid = str(captcha_id or "").strip()
+    code = str(captcha_code or "").strip().upper()
+    if not cid or not code:
+        return False
+    entry = _CAPTCHAS.pop(cid, None)
+    if entry is None:
+        return False
+    expect, exp = entry
+    if exp < time.time():
+        return False
+    return secrets.compare_digest(expect.upper(), code)
+
+
+@router.get("/auth/captcha")
+async def get_captcha() -> dict:
+    return _new_captcha()
+
+
+# ---------------------------------------------------------------- 登录限流
+def _rate_key(request: Request, identifier: str) -> str:
+    return f"{_client_ip(request)}:{identifier.lower()}"
+
+
+def _check_rate_limit(key: str) -> None:
+    now = time.time()
+    tries = [t for t in _LOGIN_FAILS.get(key, []) if now - t < LOGIN_FAIL_WINDOW]
+    if tries:
+        _LOGIN_FAILS[key] = tries
+    else:
+        _LOGIN_FAILS.pop(key, None)
+    if len(tries) >= LOGIN_FAIL_LIMIT:
+        wait = max(1, int(LOGIN_FAIL_WINDOW - (now - tries[0])))
+        raise HTTPException(status_code=429, detail=f"登录失败次数过多，请 {wait} 秒后再试")
+
+
+def _record_login_fail(key: str) -> None:
+    _LOGIN_FAILS.setdefault(key, []).append(time.time())
+
+
 async def get_current_user(request: Request) -> User:
     raw = request.cookies.get(COOKIE_NAME) or ""
     if not raw:
@@ -75,28 +182,36 @@ async def get_current_user(request: Request) -> User:
         ).scalar_one_or_none()
         if sess is None:
             raise HTTPException(status_code=401, detail="未登录或登录已过期")
-        exp = sess.expires_at
-        if exp.tzinfo is None:
-            from datetime import timezone
-
-            exp = exp.replace(tzinfo=timezone.utc)
-        if exp < utcnow():
+        now = utcnow()
+        if _as_utc(sess.expires_at) < now:
+            await s.delete(sess)
+            await s.commit()
             raise HTTPException(status_code=401, detail="登录已过期，请重新登录")
         user = await s.get(User, sess.user_id)
         if user is None or not user.enabled:
             raise HTTPException(status_code=403, detail="账号已停用")
+        # 滑动过期：定期续命并记录最近活跃时间（不必每个请求都写库）
+        last = _as_utc(sess.last_seen_at) if sess.last_seen_at else None
+        if last is None or (now - last).total_seconds() > SESSION_TOUCH_SECONDS:
+            sess.last_seen_at = now
+            sess.expires_at = now + timedelta(days=SESSION_DAYS)
+            await s.commit()
         return user
 
 
 async def _issue_session(request: Request, resp: Response, user: User) -> None:
     raw = new_session_token()
+    now = utcnow()
     db = request.app.state.db
     async with db.session() as s:
         s.add(
             UserSession(
                 token_hash=hash_key(raw),
                 user_id=user.id,
-                expires_at=utcnow() + timedelta(days=SESSION_DAYS),
+                expires_at=now + timedelta(days=SESSION_DAYS),
+                last_seen_at=now,
+                user_agent=(request.headers.get("user-agent") or "")[:250] or None,
+                ip=_client_ip(request) or None,
             )
         )
         await s.commit()
@@ -106,11 +221,14 @@ async def _issue_session(request: Request, resp: Response, user: User) -> None:
 @router.post("/auth/register")
 async def register(request: Request, response: Response, body: dict) -> dict:
     username = str(body.get("username") or "").strip()
+    email = str(body.get("email") or "").strip().lower()
     password = str(body.get("password") or "")
     if not (3 <= len(username) <= 32):
         raise HTTPException(status_code=400, detail="用户名长度需 3-32 位")
     if any(c in username for c in " /\\:@?#"):
         raise HTTPException(status_code=400, detail="用户名不能包含空格或特殊字符")
+    if not email or len(email) > 128 or not _EMAIL_RE.match(email):
+        raise HTTPException(status_code=400, detail="请输入有效的邮箱地址")
     if len(password) < 8:
         raise HTTPException(status_code=400, detail="密码至少 8 位")
     db = request.app.state.db
@@ -118,27 +236,58 @@ async def register(request: Request, response: Response, body: dict) -> dict:
         exists = (await s.execute(select(User).where(User.username == username))).scalar_one_or_none()
         if exists is not None:
             raise HTTPException(status_code=400, detail="用户名已被占用")
-        user = User(username=username, password_hash=hash_password(password), role="user", enabled=True)
+        mail_used = (
+            await s.execute(select(User).where(func.lower(User.email) == email))
+        ).scalar_one_or_none()
+        if mail_used is not None:
+            raise HTTPException(status_code=400, detail="邮箱已被注册")
+        # 默认审批通过：注册即可用；管理员仍可在后台停用/删除
+        user = User(
+            username=username,
+            email=email,
+            password_hash=hash_password(password),
+            role="user",
+            enabled=True,
+        )
         s.add(user)
         await s.commit()
         await s.refresh(user)
     await _issue_session(request, response, user)
-    return {"ok": True, "username": user.username}
+    return {"ok": True, "username": user.username, "email": user.email, "role": user.role}
 
 
 @router.post("/auth/login")
 async def login(request: Request, response: Response, body: dict) -> dict:
-    username = str(body.get("username") or "").strip()
+    identifier = str(
+        body.get("username") or body.get("account") or body.get("identifier") or body.get("email") or ""
+    ).strip()
     password = str(body.get("password") or "")
+    captcha_id = str(body.get("captcha_id") or "")
+    captcha_code = str(body.get("captcha_code") or "")
+    rate_key = _rate_key(request, identifier)
+    _check_rate_limit(rate_key)
+    if not identifier or not password:
+        raise HTTPException(status_code=400, detail="请输入用户名或邮箱和密码")
+    if not _verify_captcha(captcha_id, captcha_code):
+        _record_login_fail(rate_key)
+        raise HTTPException(status_code=400, detail="验证码错误或已过期，请刷新后重试")
     db = request.app.state.db
     async with db.session() as s:
-        user = (await s.execute(select(User).where(User.username == username))).scalar_one_or_none()
+        user = (
+            await s.execute(
+                select(User).where(
+                    or_(User.username == identifier, func.lower(User.email) == identifier.lower())
+                )
+            )
+        ).scalar_one_or_none()
     if user is None or not verify_password(password, user.password_hash):
-        raise HTTPException(status_code=401, detail="用户名或密码错误")
+        _record_login_fail(rate_key)
+        raise HTTPException(status_code=401, detail="账号或密码错误")
     if not user.enabled:
         raise HTTPException(status_code=403, detail="账号已停用，请联系管理员")
+    _LOGIN_FAILS.pop(rate_key, None)
     await _issue_session(request, response, user)
-    return {"ok": True, "username": user.username, "role": user.role}
+    return {"ok": True, "username": user.username, "email": user.email, "role": user.role}
 
 
 @router.post("/auth/logout")
@@ -166,10 +315,107 @@ async def me(request: Request, user: User = Depends(get_current_user)) -> dict:
     return {
         "id": user.id,
         "username": user.username,
+        "email": user.email,
         "role": user.role,
         "keys": int(keys or 0),
         "channels": int(channels or 0),
     }
+
+
+# ---------------------------------------------------------------- 会话设备 / 修改密码
+@router.get("/me/sessions")
+async def list_my_sessions(request: Request, user: User = Depends(get_current_user)) -> dict:
+    raw = request.cookies.get(COOKIE_NAME) or ""
+    current_hash = hash_key(raw) if raw else ""
+    db = request.app.state.db
+    async with db.session() as s:
+        rows = (
+            await s.execute(
+                select(UserSession)
+                .where(UserSession.user_id == user.id)
+                .order_by(UserSession.id.desc())
+            )
+        ).scalars().all()
+    items = []
+    now = utcnow()
+    for r in rows:
+        if _as_utc(r.expires_at) < now:
+            continue
+        items.append(
+            {
+                "id": r.id,
+                "current": secrets.compare_digest(r.token_hash, current_hash) if current_hash else False,
+                "ip": r.ip or "",
+                "user_agent": r.user_agent or "",
+                "created_at": _iso(r.created_at),
+                "last_seen_at": _iso(r.last_seen_at or r.created_at),
+                "expires_at": _iso(r.expires_at),
+            }
+        )
+    return {"items": items}
+
+
+@router.delete("/me/sessions/{session_id}")
+async def delete_my_session(session_id: int, request: Request, response: Response, user: User = Depends(get_current_user)) -> dict:
+    raw = request.cookies.get(COOKIE_NAME) or ""
+    current_hash = hash_key(raw) if raw else ""
+    db = request.app.state.db
+    async with db.session() as s:
+        sess = await s.get(UserSession, session_id)
+        if sess is None or sess.user_id != user.id:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        is_current = bool(current_hash) and secrets.compare_digest(sess.token_hash, current_hash)
+        await s.delete(sess)
+        await s.commit()
+    if is_current:
+        response.delete_cookie(COOKIE_NAME, path="/")
+    return {"ok": True}
+
+
+@router.post("/me/sessions/revoke-others")
+async def revoke_other_sessions(request: Request, user: User = Depends(get_current_user)) -> dict:
+    raw = request.cookies.get(COOKIE_NAME) or ""
+    current_hash = hash_key(raw) if raw else ""
+    db = request.app.state.db
+    async with db.session() as s:
+        rows = (
+            await s.execute(select(UserSession).where(UserSession.user_id == user.id))
+        ).scalars().all()
+        revoked = 0
+        for r in rows:
+            if current_hash and secrets.compare_digest(r.token_hash, current_hash):
+                continue
+            await s.delete(r)
+            revoked += 1
+        await s.commit()
+    return {"ok": True, "revoked": revoked}
+
+
+@router.post("/me/password")
+async def change_my_password(request: Request, body: dict, user: User = Depends(get_current_user)) -> dict:
+    old_password = str(body.get("old_password") or "")
+    new_password = str(body.get("new_password") or "")
+    if len(new_password) < 8:
+        raise HTTPException(status_code=400, detail="新密码至少 8 位")
+    if not verify_password(old_password, user.password_hash):
+        raise HTTPException(status_code=400, detail="原密码错误")
+    raw = request.cookies.get(COOKIE_NAME) or ""
+    current_hash = hash_key(raw) if raw else ""
+    db = request.app.state.db
+    async with db.session() as s:
+        db_user = await s.get(User, user.id)
+        if db_user is None:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        db_user.password_hash = hash_password(new_password)
+        rows = (
+            await s.execute(select(UserSession).where(UserSession.user_id == user.id))
+        ).scalars().all()
+        for r in rows:
+            if current_hash and secrets.compare_digest(r.token_hash, current_hash):
+                continue
+            await s.delete(r)
+        await s.commit()
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------------------

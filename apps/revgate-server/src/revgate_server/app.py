@@ -64,7 +64,7 @@ def create_app(
                     pass
             await db.dispose()
 
-    app = FastAPI(title="RevGate", version="0.7.3", lifespan=lifespan)
+    app = FastAPI(title="RevGate", version="0.8.0", lifespan=lifespan)
     app.state.config = cfg
     app.state.db = db
     app.state.service = service
@@ -84,8 +84,7 @@ def create_app(
     app.include_router(anthropic_router)
     app.include_router(admin_router)
     app.include_router(user_router)
-    # 兼容别名：旧缓存页面的脚本可能把登录请求发到 /admin/api/auth/*，这里兜住，避免 404 "Not Found"
-    app.include_router(user_router, prefix="/admin")
+
 
     @app.exception_handler(HTTPException)
     async def http_exc_handler(request: Request, exc: HTTPException):

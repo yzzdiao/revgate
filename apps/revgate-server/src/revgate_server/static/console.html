@@ -204,25 +204,35 @@
     <div class="seg" id="authSeg">
       <button data-mode="login" class="active">账号登录</button>
       <button data-mode="register">注册</button>
-      <button data-mode="admin">管理员口令</button>
     </div>
     <form class="auth-form" id="authForm" autocomplete="on">
-      <div class="field" data-for="login register">
-        <label for="authUser">用户名</label>
-        <input id="authUser" type="text" autocomplete="username" placeholder="3-32 位，如 yang" />
+      <div class="field" data-for="login">
+        <label for="authUser">用户名或邮箱</label>
+        <input id="authUser" type="text" autocomplete="username" placeholder="用户名或邮箱" />
+      </div>
+      <div class="field hidden" data-for="register">
+        <label for="authRegUser">用户名</label>
+        <input id="authRegUser" type="text" autocomplete="username" placeholder="3-32 位，如 yang" />
+      </div>
+      <div class="field hidden" data-for="register">
+        <label for="authEmail">邮箱</label>
+        <input id="authEmail" type="email" autocomplete="email" placeholder="you@example.com" />
       </div>
       <div class="field" data-for="login register">
         <label for="authPass">密码</label>
         <input id="authPass" type="password" autocomplete="current-password" placeholder="至少 8 位" />
       </div>
-      <div class="field hidden" data-for="admin">
-        <label for="authToken">管理口令</label>
-        <input id="authToken" type="password" placeholder="config.yaml → admin.token" />
+      <div class="field" data-for="login">
+        <label for="authCaptcha">验证码</label>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input id="authCaptcha" type="text" maxlength="4" autocomplete="off" placeholder="右侧 4 位字符" style="flex:1;min-width:0" />
+          <img id="captchaImg" alt="验证码" title="点击刷新验证码" onclick="refreshCaptcha()" style="width:128px;height:44px;border-radius:8px;border:1px solid var(--line);cursor:pointer;flex:none;background:var(--surface-2)" />
+        </div>
       </div>
       <div class="err-text hidden" id="authErr"></div>
       <button class="btn btn-primary" type="submit" id="authSubmit">登录</button>
     </form>
-    <div class="auth-foot">登录即代表你在自建实例上使用；注册账号后可绑定自己的 DeepSeek 网页账号。</div>
+    <div class="auth-foot">注册即自动开通账号；登录后绑定自己的 DeepSeek 网页账号并创建独立令牌。管理员口令仅保留在服务器端用于应急运维。</div>
   </div>
 </div>
 
@@ -234,6 +244,7 @@
     <button class="nav-item" data-page="deepseek"><span class="ico">◇</span>我的 DeepSeek</button>
     <button class="nav-item" data-page="keys"><span class="ico">⌘</span>令牌</button>
     <button class="nav-item" data-page="logs"><span class="ico">≡</span>请求日志</button>
+    <button class="nav-item" data-page="security"><span class="ico">⚿</span>账号安全</button>
     <div class="nav-label admin-only hidden">管理</div>
     <button class="nav-item admin-only hidden" data-page="channels"><span class="ico">⇄</span>渠道</button>
     <button class="nav-item admin-only hidden" data-page="users"><span class="ico">◎</span>用户</button>
@@ -348,6 +359,32 @@
       </div>
     </section>
 
+    <!-- 账号安全 -->
+    <section id="page-security" class="hidden">
+      <div class="section-head">
+        <div><h2>账号安全</h2><p>修改登录密码、查看已登录设备并踢掉不认识的会话</p></div>
+      </div>
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-title">修改密码</div>
+        <div class="form-grid">
+          <div class="field col-4"><label for="pwOld">原密码</label><input id="pwOld" type="password" autocomplete="current-password" /></div>
+          <div class="field col-4"><label for="pwNew">新密码（至少 8 位）</label><input id="pwNew" type="password" autocomplete="new-password" /></div>
+          <div class="field col-4"><label for="pwNew2">确认新密码</label><input id="pwNew2" type="password" autocomplete="new-password" /></div>
+        </div>
+        <div class="form-actions"><button class="btn btn-primary" onclick="changeMyPassword(this)">修改密码</button><span class="hint">改完后其他设备会被强制退出登录</span></div>
+      </div>
+      <div class="card">
+        <div class="card-title" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+          <span>登录设备</span>
+          <span class="actions"><button class="btn btn-sm" onclick="loadSessions()">刷新</button><button class="btn btn-sm btn-danger" onclick="revokeOtherSessions()">退出其他设备</button></span>
+        </div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>设备</th><th>IP</th><th>最近活跃</th><th>登录时间</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody id="sessBody"><tr><td colspan="6"><div class="skeleton"></div></td></tr></tbody>
+        </table></div>
+      </div>
+    </section>
+
     <!-- 管理 · 渠道 -->
     <section id="page-channels" class="hidden">
       <div class="section-head">
@@ -386,8 +423,8 @@
       </div>
       <div class="card">
         <div class="table-wrap"><table>
-          <thead><tr><th>用户名</th><th>角色</th><th>令牌数</th><th>渠道数</th><th>注册时间</th><th>状态</th><th>操作</th></tr></thead>
-          <tbody id="userBody"><tr><td colspan="7"><div class="skeleton"></div></td></tr></tbody>
+          <thead><tr><th>用户名</th><th>邮箱</th><th>角色</th><th>令牌数</th><th>渠道数</th><th>注册时间</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody id="userBody"><tr><td colspan="8"><div class="skeleton"></div></td></tr></tbody>
         </table></div>
       </div>
     </section>
@@ -399,8 +436,7 @@
 
 <script>
 /* ================= 基础状态 ================= */
-let MODE = null;                 // 'user' | 'admin'
-let TOKEN = localStorage.getItem("revgate_admin_token") || "";
+let MODE = null;                 // null = 未登录；'user' = 已登录（Cookie 会话）
 let ME = null;
 let ADAPTERS = [];
 let CHANNELS = [];
@@ -409,7 +445,7 @@ let USERS = [];
 const API_BASE = location.origin + "/v1";
 
 const $ = (id) => document.getElementById(id);
-const isAdminMode = () => MODE === "admin" || MODE === "admin_session";
+const isAdminMode = () => !!(ME && ME.role === "admin");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmtTime = (ts) => ts ? new Date(ts).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—";
 const fmtNum = (n) => Number(n || 0).toLocaleString("zh-CN");
@@ -433,16 +469,13 @@ async function copyText(text, label = "已复制到剪贴板") {
   } catch { toast("复制失败，请长按选择复制"); }
 }
 
-/* 统一 API 调用：user 模式走 Cookie 会话 /api/*；admin 模式走 X-Admin-Token /admin/api/* */
+/* 统一 API 调用：全部走 Cookie 会话；/me/* 与 /auth/* 走 /api，管理接口走 /admin/api */
 async function api(path, opts = {}) {
-  // /me/* 和 /auth/* 永远属于当前登录用户的个人接口；管理接口才走 /admin/api
   const personal = path.startsWith("/me") || path.startsWith("/auth");
-  const base = personal ? "/api" : ((MODE === "admin" || MODE === "admin_session") ? "/admin/api" : "/api");
+  const base = personal ? "/api" : (isAdminMode() ? "/admin/api" : "/api");
   const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
-  if (MODE === "admin") headers["X-Admin-Token"] = TOKEN;
   const res = await fetch(base + path, { ...opts, headers, credentials: "same-origin" });
-  if (res.status === 401 && MODE === "user" && !path.startsWith("/auth/")) { showAuth(); throw new Error("登录已过期"); }
-  if (res.status === 401 && MODE === "admin") { localStorage.removeItem("revgate_admin_token"); TOKEN = ""; showAuth(); throw new Error("管理口令失效"); }
+  if (res.status === 401 && !path.startsWith("/auth")) { showAuth(); throw new Error("登录已过期，请重新登录"); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const d = data.detail;
@@ -453,6 +486,18 @@ async function api(path, opts = {}) {
 
 /* ================= 登录 / 注册 ================= */
 let AUTH_MODE = "login";
+let CAPTCHA_ID = "";
+
+async function refreshCaptcha() {
+  const img = $("captchaImg");
+  if (!img) return;
+  try {
+    const res = await fetch("/api/auth/captcha", { credentials: "same-origin" });
+    const d = await res.json();
+    if (res.ok && d.image) { CAPTCHA_ID = d.id; img.src = d.image; }
+  } catch {}
+}
+
 document.getElementById("authSeg").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-mode]"); if (!b) return;
   AUTH_MODE = b.dataset.mode;
@@ -460,8 +505,9 @@ document.getElementById("authSeg").addEventListener("click", (e) => {
   document.querySelectorAll("#authForm .field[data-for]").forEach((f) => {
     f.classList.toggle("hidden", !f.dataset.for.split(" ").includes(AUTH_MODE));
   });
-  $("authSubmit").textContent = AUTH_MODE === "login" ? "登录" : AUTH_MODE === "register" ? "注册并进入" : "进入管理台";
+  $("authSubmit").textContent = AUTH_MODE === "login" ? "登录" : "注册并进入";
   $("authErr").classList.add("hidden");
+  if (AUTH_MODE === "login") refreshCaptcha();
 });
 
 $("authForm").addEventListener("submit", async (e) => {
@@ -470,38 +516,41 @@ $("authForm").addEventListener("submit", async (e) => {
   errEl.classList.add("hidden");
   const btn = $("authSubmit"); btn.disabled = true;
   try {
-    if (AUTH_MODE === "admin") {
-      const v = $("authToken").value.trim();
-      if (!v) throw new Error("请输入管理口令");
-      TOKEN = v; MODE = "admin";
-      await api("/auth/check", { method: "POST" });
-      localStorage.setItem("revgate_admin_token", v);
-      await enterApp();
-    } else {
-      const username = $("authUser").value.trim();
+    MODE = null; ME = null;
+    let url = "/api/auth/login", payload;
+    if (AUTH_MODE === "login") {
+      const account = $("authUser").value.trim();
       const password = $("authPass").value;
-      if (!username || !password) throw new Error("请填写用户名和密码");
-      // 账号登录/注册固定走 /api（清理上一次会话残留的 admin 状态，避免打到 /admin/api 上 404）
-      MODE = null; TOKEN = "";
-      localStorage.removeItem("revgate_admin_token");
-      const res = await fetch("/api/auth/" + AUTH_MODE, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "same-origin",
-        body: JSON.stringify({ username, password }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const d = data.detail;
-        throw new Error(typeof d === "string" ? d : `登录失败（${res.status}）`);
-      }
-      MODE = data.role === "admin" ? "admin_session" : "user";
-      await enterApp();
+      const captcha_code = $("authCaptcha").value.trim();
+      if (!account || !password) throw new Error("请填写用户名或邮箱和密码");
+      if (!captcha_code) throw new Error("请填写验证码");
+      payload = { username: account, password, captcha_id: CAPTCHA_ID, captcha_code };
+    } else {
+      const username = $("authRegUser").value.trim();
+      const email = $("authEmail").value.trim();
+      const password = $("authPass").value;
+      if (!username || !email || !password) throw new Error("请填写用户名、邮箱和密码");
+      url = "/api/auth/register";
+      payload = { username, email, password };
     }
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (AUTH_MODE === "login") { $("authCaptcha").value = ""; refreshCaptcha(); }
+      const d = data.detail;
+      throw new Error(typeof d === "string" ? d : `${AUTH_MODE === "login" ? "登录" : "注册"}失败（${res.status}）`);
+    }
+    MODE = "user";
+    if (AUTH_MODE === "login") $("authCaptcha").value = "";
+    await enterApp();
   } catch (err) {
     errEl.textContent = err.message || String(err);
     errEl.classList.remove("hidden");
-      MODE = null;
   } finally { btn.disabled = false; }
 });
 
@@ -509,25 +558,22 @@ function showAuth() {
   MODE = null; ME = null;
   $("authView").classList.remove("hidden");
   $("appView").classList.add("hidden");
+  if (AUTH_MODE === "login") refreshCaptcha();
 }
 async function doLogout() {
-  try { if (MODE === "user" || MODE === "admin_session") await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }); } catch {}
-  localStorage.removeItem("revgate_admin_token"); TOKEN = ""; MODE = null; ME = null;
+  try { await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }); } catch {}
+  MODE = null; ME = null;
   showAuth();
 }
 
 async function enterApp() {
-  if (MODE === "admin") {
-    ME = { username: "管理员", role: "admin" };
-  } else {
-    ME = await api("/me");
-  }
+  ME = await api("/me");
   $("authView").classList.add("hidden");
   $("appView").classList.remove("hidden");
   $("whoName").textContent = ME.username;
   $("whoRole").textContent = ME.role === "admin" ? "管理员" : "普通用户";
   $("whoAvatar").textContent = (ME.username || "?").slice(0, 1).toUpperCase();
-  const isAdmin = MODE === "admin" || MODE === "admin_session" || (ME && ME.role === "admin");
+  const isAdmin = !!(ME && ME.role === "admin");
   document.querySelectorAll(".admin-only").forEach((el) => el.classList.toggle("hidden", !isAdmin));
   $("greeting").textContent = `${greetingWord()}，${ME.username}`;
   $("greetingSub").textContent = isAdmin ? "管理渠道、用户与全局运行状态" : "查看用量，管理你的令牌与 DeepSeek 账号";
@@ -547,10 +593,10 @@ document.querySelector(".side").addEventListener("click", (e) => {
 function switchPage(page) {
   if (page !== "deepseek" && typeof cancelQr === "function") cancelQr();
   document.querySelectorAll(".side .nav-item").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
-  ["overview", "deepseek", "keys", "logs", "channels", "users"].forEach((p) => {
+  ["overview", "deepseek", "keys", "logs", "security", "channels", "users"].forEach((p) => {
     $("page-" + p).classList.toggle("hidden", p !== page);
   });
-  const loaders = { overview: loadOverview, deepseek: loadDeepSeek, keys: loadKeys, logs: loadLogs, channels: enterChannels, users: loadUsers };
+  const loaders = { overview: loadOverview, deepseek: loadDeepSeek, keys: loadKeys, logs: loadLogs, security: loadSecurity, channels: enterChannels, users: loadUsers };
   (loaders[page] || (() => {}))();
 }
 
@@ -593,12 +639,6 @@ async function loadOverview() {
 
 /* ================= 我的 DeepSeek ================= */
 async function loadDeepSeek() {
-  if (MODE === "admin") {
-    // 仅「管理口令」无账号模式不能绑定个人 DeepSeek；用账号密码登录的管理员可以正常绑定
-    $("dsBound").innerHTML = `<div class="card"><div class="empty"><div class="empty-title">请用账号密码登录后绑定</div><div class="empty-desc">管理口令模式没有个人账号；用「杨宗保」这类管理员账号登录即可在「我的 DeepSeek」绑定，或在「渠道」页统一管理所有渠道。</div></div></div>`;
-    $("dsBindArea").classList.add("hidden");
-    return;
-  }
   try {
     const d = await api("/me/channels");
     const ch = (d.items || []).find((c) => c.type === "deepseek-web");
@@ -971,29 +1011,107 @@ async function loadUsers() {
   try {
     const d = await api("/users"); USERS = d.items || [];
     if (!USERS.length) {
-      $("userBody").innerHTML = `<tr><td colspan="7"><div class="empty"><div class="empty-title">还没有注册用户</div><div class="empty-desc">让对方打开本站点注册账号，就能各自绑定 DeepSeek、领独立令牌</div></div></td></tr>`;
+      $("userBody").innerHTML = `<tr><td colspan="8"><div class="empty"><div class="empty-title">还没有注册用户</div><div class="empty-desc">让对方打开本站点注册账号，就能各自绑定 DeepSeek、领独立令牌</div></div></td></tr>`;
       return;
     }
     $("userBody").innerHTML = USERS.map((u) => `<tr>
       <td><span style="font-weight:600">${esc(u.username)}</span> <span class="muted">#${u.id}</span></td>
+      <td>${u.email ? esc(u.email) : '<span class="muted">—</span>'}</td>
       <td>${u.role === "admin" ? '<span class="chip chip-plain">管理员</span>' : '<span class="chip chip-plain">普通用户</span>'}</td>
       <td>${u.keys}</td><td>${u.channels}</td><td>${fmtTime(u.created_at)}</td>
       <td>${u.enabled ? '<span class="chip chip-ok">正常</span>' : '<span class="chip chip-off">已停用</span>'}</td>
       <td><div class="actions">
+        <button class="btn btn-sm" onclick="resetUserPassword(${u.id}, '${esc(u.username).replace(/'/g, "\\'")}')">重置密码</button>
         <button class="btn btn-sm" onclick="toggleUser(${u.id}, ${!u.enabled})">${u.enabled ? "停用" : "启用"}</button>
         <button class="btn btn-sm btn-danger" onclick="delUser(${u.id}, '${esc(u.username).replace(/'/g, "\\'")}')">删除</button>
       </div></td></tr>`).join("");
-  } catch (e) { $("userBody").innerHTML = `<tr><td colspan="7"><div class="empty"><div class="empty-title">加载失败</div><div class="empty-desc">${esc(e.message)}</div><button class="btn" onclick="loadUsers()">重试</button></div></td></tr>`; }
+  } catch (e) { $("userBody").innerHTML = `<tr><td colspan="8"><div class="empty"><div class="empty-title">加载失败</div><div class="empty-desc">${esc(e.message)}</div><button class="btn" onclick="loadUsers()">重试</button></div></td></tr>`; }
 }
 async function toggleUser(id, enabled) {
-  try { await api(`/users/${id}`, { method: "PATCH", body: JSON.stringify({ enabled }) }); toast(enabled ? "已启用" : "已停用"); await loadUsers(); }
+  try { await api(`/users/${id}`, { method: "PATCH", body: JSON.stringify({ enabled }) }); toast(enabled ? "已启用" : "已停用（该用户现有登录已失效）"); await loadUsers(); }
   catch (e) { toast("操作失败: " + e.message); }
+}
+function resetUserPassword(id, name) {
+  return new Promise((resolve) => {
+    const root = $("modalRoot");
+    root.innerHTML = `<div class="modal-mask"><div class="modal" role="dialog" aria-modal="true">
+      <h3>重置密码</h3><p>为「${esc(name)}」设置新密码（至少 8 位）；重置后其所有登录设备会被强制退出。</p>
+      <div class="field"><label for="resetPassInput">新密码</label><input id="resetPassInput" type="password" autocomplete="new-password" placeholder="至少 8 位" /></div>
+      <div class="form-actions">
+        <button class="btn" data-act="cancel">取消</button>
+        <button class="btn btn-primary" data-act="ok">确认重置</button>
+      </div></div></div>`;
+    const close = (v) => { root.innerHTML = ""; resolve(v); };
+    root.querySelector(".modal-mask").addEventListener("click", (e) => { if (e.target.classList.contains("modal-mask")) close(null); });
+    root.querySelector('[data-act="cancel"]').onclick = () => close(null);
+    root.querySelector('[data-act="ok"]').onclick = async () => {
+      const pw = root.querySelector("#resetPassInput").value;
+      if (pw.length < 8) { toast("密码至少 8 位"); return; }
+      try {
+        await api(`/users/${id}`, { method: "PATCH", body: JSON.stringify({ password: pw }) });
+        close(true); toast("密码已重置"); await loadUsers();
+      } catch (e) { toast("重置失败: " + e.message); }
+    };
+  });
 }
 async function delUser(id, name) {
   const ok = await confirmDialog({ title: "删除用户？", desc: `「${name}」将无法登录控制台；其已有令牌与渠道不会被自动清理。`, okText: "删除用户", danger: true });
   if (!ok) return;
   try { await api(`/users/${id}`, { method: "DELETE" }); toast("用户已删除"); await loadUsers(); }
   catch (e) { toast("删除失败: " + e.message); }
+}
+
+/* ================= 账号安全 ================= */
+async function loadSecurity() {
+  await loadSessions();
+}
+async function loadSessions() {
+  try {
+    const d = await api("/me/sessions");
+    const items = d.items || [];
+    if (!items.length) {
+      $("sessBody").innerHTML = `<tr><td colspan="6"><div class="empty"><div class="empty-desc">暂无登录会话</div></div></td></tr>`;
+      return;
+    }
+    $("sessBody").innerHTML = items.map((x) => `<tr>
+      <td style="max-width:260px"><div style="font-weight:600">${esc(x.user_agent || "未知设备")}</div></td>
+      <td>${esc(x.ip || "—")}</td>
+      <td>${fmtTime(x.last_seen_at)}</td>
+      <td>${fmtTime(x.created_at)}</td>
+      <td>${x.current ? '<span class="chip chip-ok">当前设备</span>' : '<span class="chip chip-plain">已登录</span>'}</td>
+      <td><button class="btn btn-sm ${x.current ? "" : "btn-danger"}" onclick="revokeSession(${x.id}, ${x.current ? "true" : "false"})">${x.current ? "退出登录" : "下线"}</button></td>
+    </tr>`).join("");
+  } catch (e) { $("sessBody").innerHTML = `<tr><td colspan="6"><div class="empty"><div class="empty-title">加载失败</div><div class="empty-desc">${esc(e.message)}</div><button class="btn" onclick="loadSessions()">重试</button></div></td></tr>`; }
+}
+async function revokeSession(id, isCurrent) {
+  const ok = await confirmDialog({ title: isCurrent ? "退出当前设备？" : "下线该设备？", desc: isCurrent ? "当前设备会退出登录，需要重新输入账号密码和验证码。" : "该设备的登录会话会立刻失效。", okText: isCurrent ? "退出登录" : "下线", danger: true });
+  if (!ok) return;
+  try {
+    await api(`/me/sessions/${id}`, { method: "DELETE" });
+    if (isCurrent) { MODE = null; ME = null; showAuth(); toast("已退出登录"); }
+    else { toast("设备已下线"); await loadSessions(); }
+  } catch (e) { toast("操作失败: " + e.message); }
+}
+async function revokeOtherSessions() {
+  const ok = await confirmDialog({ title: "退出其他设备？", desc: "除了当前设备，其他所有已登录设备都会被立刻踢下线。", okText: "退出其他设备" });
+  if (!ok) return;
+  try {
+    const d = await api("/me/sessions/revoke-others", { method: "POST" });
+    toast(`已退出 ${d.revoked || 0} 个其他设备`); await loadSessions();
+  } catch (e) { toast("操作失败: " + e.message); }
+}
+async function changeMyPassword(btn) {
+  const old_password = $("pwOld").value, new_password = $("pwNew").value, again = $("pwNew2").value;
+  if (!old_password || !new_password) return toast("请填写原密码和新密码");
+  if (new_password.length < 8) return toast("新密码至少 8 位");
+  if (new_password !== again) return toast("两次输入的新密码不一致");
+  btn.disabled = true;
+  try {
+    await api("/me/password", { method: "POST", body: JSON.stringify({ old_password, new_password }) });
+    $("pwOld").value = ""; $("pwNew").value = ""; $("pwNew2").value = "";
+    toast("密码已修改，其他设备已退出"); await loadSessions();
+  } catch (e) { toast("修改失败: " + e.message); }
+  finally { btn.disabled = false; }
 }
 
 /* ================= 确认弹窗 ================= */
@@ -1020,14 +1138,10 @@ function confirmDialog({ title, desc, okText = "确认", danger = false }) {
     const res = await fetch("/api/me", { credentials: "same-origin" });
     if (res.ok) {
       const me = await res.json();
-      MODE = me.role === "admin" ? "admin_session" : "user";
+      MODE = "user"; ME = me;
       await enterApp(); return;
     }
   } catch {}
-  if (TOKEN) {
-    try { MODE = "admin"; await api("/auth/check", { method: "POST" }); await enterApp(); return; }
-    catch { MODE = null; localStorage.removeItem("revgate_admin_token"); TOKEN = ""; }
-  }
   showAuth();
 })();
 </script>

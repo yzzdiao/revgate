@@ -1,13 +1,37 @@
 """v0.6 多用户：注册登录、令牌/渠道隔离、站内绑定 DeepSeek、管理端用户列表。"""
 from __future__ import annotations
 
+import base64
+import re
+
 from fastapi.testclient import TestClient
 
 
-def _register(c: TestClient, username: str, password: str = "password123") -> dict:
-    r = c.post("/api/auth/register", json={"username": username, "password": password})
+def _register(c: TestClient, username: str, password: str = "password123", email: str | None = None) -> dict:
+    r = c.post(
+        "/api/auth/register",
+        json={"username": username, "email": email or f"{username}@example.com", "password": password},
+    )
     assert r.status_code == 200, r.text
     return r.json()
+
+
+def _captcha(c: TestClient) -> tuple[str, str]:
+    r = c.get("/api/auth/captcha")
+    assert r.status_code == 200, r.text
+    d = r.json()
+    svg = base64.b64decode(d["image"].split(",", 1)[1]).decode("utf-8")
+    code = "".join(re.findall(r"<text[^>]*>([^<]+)</text>", svg))
+    assert len(code) == 4, svg
+    return d["id"], code
+
+
+def _login(c: TestClient, identifier: str, password: str):
+    cid, code = _captcha(c)
+    return c.post(
+        "/api/auth/login",
+        json={"username": identifier, "password": password, "captcha_id": cid, "captcha_code": code},
+    )
 
 
 def test_register_login_logout_and_me(client):
@@ -15,16 +39,23 @@ def test_register_login_logout_and_me(client):
     me = client.get("/api/me")
     assert me.status_code == 200 and me.json()["username"] == "alice" and me.json()["role"] == "user"
     # 重名拒绝
-    r2 = TestClient(client.app).post("/api/auth/register", json={"username": "alice", "password": "password123"})
+    r2 = TestClient(client.app).post(
+        "/api/auth/register",
+        json={"username": "alice", "email": "alice2@example.com", "password": "password123"},
+    )
     assert r2.status_code == 400
     # 退出后未登录
     assert client.post("/api/auth/logout").status_code == 200
     assert client.get("/api/me").status_code == 401
     # 密码错误拒绝
-    bad = client.post("/api/auth/login", json={"username": "alice", "password": "wrong-pass"})
+    bad = _login(client, "alice", "wrong-pass")
     assert bad.status_code == 401
-    ok = client.post("/api/auth/login", json={"username": "alice", "password": "password123"})
+    ok = _login(client, "alice", "password123")
     assert ok.status_code == 200
+    # 支持邮箱登录（大小写不敏感）
+    assert client.post("/api/auth/logout").status_code == 200
+    ok_mail = _login(client, "ALICE@example.com", "password123")
+    assert ok_mail.status_code == 200 and ok_mail.json()["username"] == "alice"
 
 
 def test_keys_and_channels_are_isolated_per_user(app, client, admin_headers):
@@ -79,7 +110,7 @@ def test_keys_and_channels_are_isolated_per_user(app, client, admin_headers):
     # 停用 bob 后其会话被拒
     bob_id = c2.get("/api/me").json()["id"]
     assert c1.patch(f"/admin/api/users/{bob_id}", headers=admin_headers, json={"enabled": False}).status_code == 200
-    assert c2.get("/api/me").status_code == 403
+    assert c2.get("/api/me").status_code == 401
 
 
 def test_bind_deepseek_with_pasted_token_creates_owned_channel(app, client, admin_headers, monkeypatch):
@@ -161,27 +192,28 @@ def test_admin_role_account_can_login_and_use_admin_api_with_cookie(app, client,
     assert client.get("/admin/api/users").status_code == 200
     # 重新登录时返回 role=admin（前端据此进入管理员视图）
     client.post("/api/auth/logout")
-    login = client.post("/api/auth/login", json={"username": "boss", "password": "password123"})
+    login = _login(client, "boss", "password123")
     assert login.json()["role"] == "admin"
     assert client.get("/admin/api/overview").status_code == 200
 
 
-def test_login_alias_under_admin_prefix(app, client):
-    """旧缓存页面可能把登录请求发到 /admin/api/auth/*；别名必须可用（不再 404 Not Found）。"""
-    r = client.post("/admin/api/auth/register", json={"username": "alias-user", "password": "password123"})
-    assert r.status_code == 200, r.text
-    c2 = TestClient(app)
-    r = c2.post("/admin/api/auth/login", json={"username": "alias-user", "password": "password123"})
-    assert r.status_code == 200 and r.json()["username"] == "alias-user"
-    assert c2.get("/api/me").status_code == 200
+def test_legacy_admin_auth_alias_removed(app, client):
+    """v0.8.0 起登录只有一套入口 /api/auth/*；旧的 /admin/api/auth/* 别名移除。"""
+    r = client.post("/admin/api/auth/register", json={"username": "alias-user", "email": "a@example.com", "password": "password123"})
+    assert r.status_code == 404
+    assert client.get("/admin/api/auth/captcha").status_code == 404
 
 
-def test_console_lets_admin_session_bind_deepseek(client):
-    """管理员账号（账号密码登录）也要能进「我的 DeepSeek」绑定，不能只限普通用户。"""
+def test_console_unified_login_ui(client):
+    """v0.8.0：登录卡片只有账号登录/注册，带图形验证码；管理员账号同样能进「我的 DeepSeek」。"""
     from pathlib import Path
 
     html = (Path(__file__).resolve().parent.parent / "apps/revgate-server/src/revgate_server/static/console.html").read_text(encoding="utf-8")
-    assert 'if (MODE === "admin") {' in html  # 只有口令模式被拦
+    assert 'data-mode="admin"' not in html
+    assert 'auth/captcha' in html
+    assert '/me/password' in html
+    assert '/me/sessions' in html
+    assert '"username或邮箱"' not in html
     assert 'const personal = path.startsWith("/me") || path.startsWith("/auth");' in html
 
 

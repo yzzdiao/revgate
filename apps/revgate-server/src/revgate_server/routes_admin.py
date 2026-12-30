@@ -14,6 +14,7 @@ from revgate_core import (
     User,
     UserSession,
     hash_key,
+    hash_password,
     adapter_info,
     get_adapter_class,
     hash_key,
@@ -272,6 +273,7 @@ async def list_users(request: Request) -> dict:
             {
                 "id": u.id,
                 "username": u.username,
+                "email": getattr(u, "email", None) or "",
                 "role": u.role,
                 "enabled": u.enabled,
                 "created_at": _iso(u.created_at),
@@ -294,8 +296,28 @@ async def update_user(request: Request, user_id: int, body: dict) -> dict:
             u.enabled = bool(body["enabled"])
         if body.get("role") in ("admin", "user"):
             u.role = body["role"]
+        new_password = body.get("password")
+        password_changed = False
+        if new_password:
+            if len(str(new_password)) < 8:
+                raise HTTPException(status_code=400, detail="密码至少 8 位")
+            u.password_hash = hash_password(str(new_password))
+            password_changed = True
+        # 停用或重置密码时，踢掉该用户现有的所有登录会话
+        if (not u.enabled) or password_changed:
+            rows = (
+                await s.execute(select(UserSession).where(UserSession.user_id == u.id))
+            ).scalars().all()
+            for r in rows:
+                await s.delete(r)
         await s.commit()
-        return {"ok": True, "id": u.id, "enabled": u.enabled, "role": u.role}
+        return {
+            "ok": True,
+            "id": u.id,
+            "enabled": u.enabled,
+            "role": u.role,
+            "password_changed": password_changed,
+        }
 
 
 @router.delete("/users/{user_id}", dependencies=[Depends(require_admin)])
@@ -305,6 +327,11 @@ async def delete_user(request: Request, user_id: int) -> dict:
         u = await s.get(User, user_id)
         if u is None:
             raise HTTPException(status_code=404, detail="user not found")
+        rows = (
+            await s.execute(select(UserSession).where(UserSession.user_id == user_id))
+        ).scalars().all()
+        for r in rows:
+            await s.delete(r)
         await s.delete(u)
         await s.commit()
     return {"ok": True}
