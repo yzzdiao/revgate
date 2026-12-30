@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator
@@ -232,6 +233,29 @@ class GatewayService:
         return "（已匹配到但当前不可用的渠道：" + "；".join(notes[:3]) + "。修好后可在管理台点「测试/启用」恢复）"
 
     # ---------------- 转发 ----------------
+    def _debug_dump_request(self, req: ChatRequest, effective_req: ChatRequest, emulate: bool) -> None:
+        """临时排查用：REVGATE_DEBUG_CAPTURE=1 时把每条请求的原始消息/工具/模拟后的消息落盘到 data/debug_req。"""
+        from pathlib import Path
+
+        d = Path("/app/data/debug_req")
+        d.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime("%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}"
+        tools = []
+        for t in (req.extra or {}).get("tools") or []:
+            fn = t.get("function") if isinstance(t, dict) and isinstance(t.get("function"), dict) else t
+            if isinstance(fn, dict):
+                tools.append(fn.get("name"))
+        rec = {
+            "ts": ts,
+            "model": req.model,
+            "emulate": emulate,
+            "extra_keys": sorted((req.extra or {}).keys()),
+            "tool_names": tools,
+            "messages": req.messages,
+            "effective_messages": effective_req.messages,
+        }
+        (d / f"{ts}_req.json").write_text(json.dumps(rec, ensure_ascii=False, default=str), encoding="utf-8")
+
     async def chat_stream(self, key: ApiKey, req: ChatRequest) -> AsyncIterator[Delta]:
         """带失败切换的转发。
 
@@ -291,6 +315,11 @@ class GatewayService:
                         # 上游没有 tools 协议：把 tools 编译成系统提示，回复里的 <tool_call> 再解析回标准 tool_calls
                         compact = (adapter.config or {}).get("tool_instructions") != "full"
                         effective_req = build_emulated_request(effective_req, compact=compact)
+                    if os.environ.get("REVGATE_DEBUG_CAPTURE"):
+                        try:
+                            self._debug_dump_request(req, effective_req, emulate)
+                        except Exception:  # noqa: BLE001
+                            pass
                     agen = adapter.chat(effective_req).__aiter__()
                     if emulate:
                         agen = emulate_tool_calls(agen).__aiter__()

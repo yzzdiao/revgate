@@ -1,6 +1,6 @@
 [project]
 name = "revgate-adapters"
-version = "0.8.7"
+version = "0.8.8"
 description = "RevGate 内置适配器：OpenAI 兼容直通、本地回显、网页会话型模板"
 requires-python = ">=3.11"
 dependencies = [

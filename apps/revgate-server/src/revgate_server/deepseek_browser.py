@@ -13,6 +13,7 @@ import base64
 import json
 import logging
 import os
+import re
 import shutil
 from typing import Any
 
@@ -188,41 +189,54 @@ async def submit_password(engine: dict[str, Any], account: str, password: str) -
 
 
 _CAPTCHA_PROMPT_HINTS = ("点击图中", "请依次", "依次点击", "点击图", "点击下方")
+_MFA_SENT_HINTS = ("已发送至", "已发送到", "秒后重发")
+_MFA_FAIL_HINTS = ("频繁", "稍后再试")
+
+# 找页面上当前可见的图形验证码图片（DeepSeek 用的是第三方风控验证码 <img>，约 294x147）。
+# 注意：不要求「点击图中…」提示文案同时出现——风控 SDK 加载慢时图片和文案不是同一帧渲染，
+# 只认「提示文案存在」会漏判验证码（v0.8.7 线上就因此误报「已发送」而短信根本没发）。
+_FIND_CAPTCHA_JS = """() => {
+  const vis = [];
+  for (const e of document.querySelectorAll('img')) {
+    const r = e.getBoundingClientRect();
+    if (r.width >= 100 && r.height >= 50 && r.x >= 0 && r.y >= 0) {
+      vis.push({x: r.x, y: r.y, w: r.width, h: r.height});
+    }
+  }
+  if (!vis.length) return null;
+  vis.sort((a, b) => b.w * b.h - a.w * a.h);
+  return vis[0];
+}"""
+
+
+async def _captcha_box(page) -> dict[str, Any] | None:
+    try:
+        return await page.evaluate(_FIND_CAPTCHA_JS)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 async def read_captcha(engine: dict[str, Any]) -> dict[str, Any] | None:
-    """页面若弹出了图形验证码（「点击图中最小的红色球体」这类），截图并返回 {prompt, bbox, image(dataURL)}。"""
+    """页面若弹出了图形验证码（「点击图中最小的红色球体」这类），截图并返回 {prompt, bbox, image(dataURL)}。
+
+    只要能找到可见的验证码图片就返回；prompt 找不到时留空（前端会用通用提示文案）。
+    """
     page = engine.get("page")
     if page is None:
         return None
+    b = await _captcha_box(page)
+    if not b:
+        return None
+    prompt = ""
     try:
-        info = await page.evaluate(
-            """() => {
-              const vis = [];
-              for (const e of document.querySelectorAll('img')) {
-                const r = e.getBoundingClientRect();
-                if (r.width >= 100 && r.height >= 50 && r.x >= 0 && r.y >= 0) {
-                  vis.push({x: r.x, y: r.y, w: r.width, h: r.height});
-                }
-              }
-              if (!vis.length) return null;
-              vis.sort((a, b) => b.w * b.h - a.w * a.h);
-              const body = document.body.innerText || '';
-              let prompt = '';
-              for (const line of body.split('\n')) {
-                const t = line.trim();
-                if (t && (t.includes('点击图中') || t.includes('请依次') || t.includes('依次点击') || t.includes('点击图'))) {
-                  prompt = t; break;
-                }
-              }
-              return prompt ? {bbox: vis[0], prompt} : null;
-            }"""
-        )
+        body = await page.inner_text("body")
+        for line in str(body or "").split("\n"):
+            t = line.strip()
+            if t and any(h in t for h in _CAPTCHA_PROMPT_HINTS):
+                prompt = t
+                break
     except Exception:  # noqa: BLE001
-        return None
-    if not info:
-        return None
-    b = info.get("bbox") or {}
+        pass
     try:
         png = await page.screenshot(
             clip={"x": b["x"], "y": b["y"], "width": b["w"], "height": b["h"]}
@@ -230,87 +244,93 @@ async def read_captcha(engine: dict[str, Any]) -> dict[str, Any] | None:
     except Exception:  # noqa: BLE001
         return None
     return {
-        "prompt": str(info.get("prompt") or ""),
+        "prompt": prompt,
         "bbox": b,
         "image": "data:image/png;base64," + base64.b64encode(png).decode("ascii"),
     }
 
 
+def _sms_sent_in_text(text: str) -> bool:
+    return any(k in text for k in _MFA_SENT_HINTS)
+
+
 async def click_captcha_point(engine: dict[str, Any], nx: float, ny: float) -> dict[str, Any]:
     """在图形验证码上按相对坐标（0~1，相对图片宽高）点一下。
 
-    返回 {"status": "ok"}（验证通过，短信已发）/ {"status": "captcha", "captcha": ...}（还有下一张或点错了，需再点）
-    / {"status": "gone"}（验证码已经不在页面上）/ {"status": "error", "message": ...}
+    返回 {"status": "ok"}（验证通过，短信已发出）/ {"status": "captcha", "captcha": ...}（还有下一张或点错了，需再点）
+    / {"status": "error", "message": ...}；页面已无验证码但也没确认发出短信时返回 ok 并由调用方提示用户重发。
     """
     page = engine.get("page")
     if page is None:
         return {"status": "error", "message": "浏览器页面不存在"}
-    try:
-        info = await page.evaluate(
-            """() => {
-              const vis = [];
-              for (const e of document.querySelectorAll('img')) {
-                const r = e.getBoundingClientRect();
-                if (r.width >= 100 && r.height >= 50 && r.x >= 0 && r.y >= 0) {
-                  vis.push({x: r.x, y: r.y, w: r.width, h: r.height});
-                }
-              }
-              if (!vis.length) return null;
-              vis.sort((a, b) => b.w * b.h - a.w * a.h);
-              return vis[0];
-            }"""
-        )
-    except Exception:  # noqa: BLE001
-        info = None
+    info = await _captcha_box(page)
     if not info:
         return {"status": "gone"}
     try:
         x = float(info["x"]) + min(max(float(nx), 0.0), 1.0) * float(info["w"])
         y = float(info["y"]) + min(max(float(ny), 0.0), 1.0) * float(info["h"])
         await page.mouse.click(x, y)
-        await page.wait_for_timeout(1800)
     except Exception as e:  # noqa: BLE001
         return {"status": "error", "message": f"点击验证码失败: {e}"}
-    cap = await read_captcha(engine)
-    if cap:
-        return {"status": "captcha", "captcha": cap}
+    # 点完可能：①通过 → 页面几秒后出现「验证码已发送至 / N 秒后重发」；②没点中 → 换一张新图或重新弹出
     text = ""
-    try:
-        text = await page.inner_text("body")
-    except Exception:  # noqa: BLE001
-        pass
-    for kw in ("频繁", "稍后再试", "失败", "错误"):
-        if kw in text:
-            return {"status": "error", "message": f"图形验证通过，但短信可能没发出（页面提示含「{kw}」）"}
-    return {"status": "ok"}
-
-
-async def send_mfa_code(engine: dict[str, Any]) -> dict[str, Any]:
-    """点「发送验证码」让 DeepSeek 发短信；若弹出图形验证码，返回 need_captcha 让前端来点。"""
-    page = engine["page"]
-    clicked = await _click_button(page, "发送验证码")
-    if not clicked:
-        return {"ok": False, "message": "没找到「发送验证码」按钮"}
-    # 点完之后图形验证码/成功提示都可能晚一两秒才渲染：轮询最多 8 秒再下结论
-    cap = None
-    text = ""
-    for _ in range(10):
-        await page.wait_for_timeout(800)
+    for _ in range(18):
+        await page.wait_for_timeout(1000)
         cap = await read_captcha(engine)
         if cap:
-            break
+            return {"status": "captcha", "captcha": cap}
         try:
             text = await page.inner_text("body")
         except Exception:  # noqa: BLE001
             text = ""
-        if "秒后重发" in text or "已发送至" in text or "已发送到" in text:
+        if _sms_sent_in_text(text):
+            return {"status": "ok"}
+    for kw in _MFA_FAIL_HINTS:
+        if kw in text:
+            return {"status": "error", "message": f"图形验证没通过或短信发送受限（页面提示含「{kw}」），请点「重新发送」重试"}
+    if any(k in text for k in ("失败", "错误", "再试")):
+        return {"status": "error", "message": "图形验证没点中，请点「重新发送」再试一次"}
+    return {"status": "ok"}
+
+
+async def send_mfa_code(engine: dict[str, Any]) -> dict[str, Any]:
+    """点「发送验证码」让 DeepSeek 发短信；若弹出图形验证码，返回 need_captcha 让前端来点。
+
+    关键点：点完之后风控 SDK 可能在 2~15 秒后才把图形验证码图片加载出来，必须一直轮询到
+    「验证码已发送至 / N 秒后重发」出现或验证码出现为止，不能提前下「已发送」结论。
+    """
+    page = engine["page"]
+    clicked = False
+    for label in ("发送验证码", "重新发送", "重新获取", "获取验证码"):
+        clicked = await _click_button(page, label)
+        if clicked:
+            break
+    if not clicked:
+        text = ""
+        try:
+            text = await page.inner_text("body")
+        except Exception:  # noqa: BLE001
+            text = ""
+        m = re.search(r"(\d+)\s*秒后重发", text or "")
+        if m:
+            return {"ok": False, "message": f"验证码刚发送过，还需等 {m.group(1)} 秒才能点「重新发送」"}
+        return {"ok": False, "message": "没找到「发送验证码」按钮"}
+    text = ""
+    for _ in range(28):  # 最多等 ~28 秒：风控图形验证码图片可能加载得很慢
+        await page.wait_for_timeout(1000)
+        cap = await read_captcha(engine)
+        if cap:
+            return {"ok": False, "need_captcha": True, "captcha": cap, "message": "需要先完成图形验证"}
+        try:
+            text = await page.inner_text("body")
+        except Exception:  # noqa: BLE001
+            text = ""
+        if _sms_sent_in_text(text):
             return {"ok": True, "message": "验证码已发送"}
-    if cap:
-        return {"ok": False, "need_captcha": True, "captcha": cap, "message": "需要先完成图形验证"}
-    for kw in ("频繁", "稍后再试", "失败", "错误"):
+    for kw in _MFA_FAIL_HINTS:
         if kw in text:
             return {"ok": False, "message": f"发送验证码可能失败（页面提示含「{kw}」）"}
-    return {"ok": True, "message": "验证码已发送（若手机没收到，请点「重新发送」）"}
+    return {"ok": False, "message": "还没确认到短信发出，请稍等几秒后点「重新发送」再试"}
 
 
 async def verify_mfa_code(engine: dict[str, Any], code: str) -> dict[str, Any]:

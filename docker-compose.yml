@@ -4,7 +4,7 @@
 services:
   revgate:
     build: .
-    image: revgate:0.8.7
+    image: revgate:0.8.8
     container_name: revgate
     restart: unless-stopped
     ports:
@@ -18,6 +18,8 @@ services:
       REVGATE_DATABASE_URL: sqlite+aiosqlite:////app/data/revgate.db
       REVGATE_CONFIG: /app/config.yaml
       TZ: Asia/Shanghai
+      # 临时排查开关：设为 1 时把每条请求的原始消息 / 模拟后 prompt 落盘到 data/debug_req
+      REVGATE_DEBUG_CAPTURE: ${REVGATE_DEBUG_CAPTURE:-}
     volumes:
       - ./data:/app/data
       - ./config.yaml:/app/config.yaml:ro

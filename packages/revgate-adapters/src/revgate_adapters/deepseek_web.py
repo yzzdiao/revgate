@@ -34,6 +34,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import re
 import threading
 from collections.abc import AsyncIterator
@@ -631,6 +632,28 @@ class DeepSeekWebAdapter(Adapter):
             prefer_continue=bool(extra.get("_tool_continuation")),
         )
         switches = self._resolve_switches(req.model, req.extra or {})
+
+        if os.environ.get("REVGATE_DEBUG_CAPTURE"):
+            try:
+                from pathlib import Path
+
+                d = Path("/app/data/debug_req")
+                d.mkdir(parents=True, exist_ok=True)
+                ts = time.strftime("%Y%m%d_%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}"
+                meta = {
+                    "ts": ts,
+                    "model": req.model,
+                    "switches": switches,
+                    "reuse": plan.reuse,
+                    "is_new": plan.is_new_remote_session,
+                    "turns": getattr(plan.record, "turns", None),
+                    "rmsgs": len(req.messages or []),
+                    "prompt_len": len(plan.prompt or ""),
+                }
+                (d / f"{ts}_plan.json").write_text(json.dumps(meta, ensure_ascii=False, default=str), encoding="utf-8")
+                (d / f"{ts}_prompt.txt").write_text(plan.prompt or "", encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                pass
 
         # 网页端有输入长度上限：先按 max_prompt_chars 压缩一次，仍超长再降级到 8k 字符重试一次
         limit = int(self.config.get("max_prompt_chars") or DEFAULT_MAX_PROMPT_CHARS)
