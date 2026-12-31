@@ -1,6 +1,6 @@
 [project]
 name = "revgate-server"
-version = "0.9.1"
+version = "0.9.2"
 description = "RevGate HTTP 服务：OpenAI 兼容接口 + 管理 API + 管理台"
 requires-python = ">=3.11"
 dependencies = [

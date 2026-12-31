@@ -31,7 +31,7 @@
 
 - **DeepSeek 网页版**：日常对话无限聊，绑上后直接当 `deepseek-chat` 用；
 - **腾讯 WorkBuddy**：账号自带免费额度，还送 42+ 个模型（DeepSeek-V4.1-Flash、GLM-5.4、Kimi-K3.1-Pro、MiniMax-M4、混元……），**原生支持工具调用与思考流**；
-- **豆包（内置网页版适配器）**：控制台「我的豆包」用手机豆包 App 扫码一键获取登录态（或手动粘贴 Cookie）即接入，`doubao-web` 快速回答 / `doubao-web-think` 深度思考；**Muse 等**用 `openai-compat` 接你自己的 Key 或网关，或按 [docs/adapter-guide.md](docs/adapter-guide.md) 写个新适配器，**热加载即生效**；
+- **豆包（内置网页版适配器）**：控制台「我的豆包」扫码一键登录，或用脚本复用你已登录的浏览器会话一键回传 Cookie 即接入，`doubao-web` 快速回答 / `doubao-web-think` 深度思考；**Muse 等**用 `openai-compat` 接你自己的 Key 或网关，或按 [docs/adapter-guide.md](docs/adapter-guide.md) 写个新适配器，**热加载即生效**；
 - 不够时再叠一个 DeepSeek 官方 API 渠道兜底，同一模型名多渠道按优先级自动切换。
 
 > 一句话：**模型来源是你自己的账号，API 出口是你自己的服务器，Key 是你自己发的。**

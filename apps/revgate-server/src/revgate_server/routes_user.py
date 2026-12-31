@@ -1309,6 +1309,112 @@ async def doubao_bind(request: Request, body: dict, user: User = Depends(get_cur
     return {"ok": True, "method": "cookie", "channel": _public_channel(ch)}
 
 
+_DB_BIND_TOKENS: dict[str, dict[str, Any]] = {}
+DB_BIND_TOKEN_TTL = 300.0
+_PUBLIC_BASE = os.environ.get("REVGATE_PUBLIC_URL") or "https://revgate.gatsbyzz.site"
+_CORS_ANY = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+}
+
+
+def _doubao_bind_script(token: str, base: str) -> str:
+    """生成可在已登录 www.doubao.com 的 DevTools Console 里直接运行的绑定脚本。"""
+    js = (
+        "(async () => {\n"
+        "  const API = " + json.dumps(base.rstrip('/')) + ";\n"
+        "  const TOKEN = " + json.dumps(token) + ";\n"
+        "  const read = () => { try { return document.cookie || ''; } catch (e) { return ''; } };\n"
+        "  const hasSid = (c) => /(^|;\\s*)sessionid=/.test(c);\n"
+        "  let cookie = read();\n"
+        "  if (!hasSid(cookie)) {\n"
+        "    cookie = prompt('当前页面 JS 读不到 sessionid（可能是 HttpOnly）。请在本页 F12 → Network → 点任意请求 → Request Headers 复制整段 Cookie 粘贴到下面：', '') || '';\n"
+        "  }\n"
+        "  if (!hasSid(cookie)) { console.error('没有拿到含 sessionid 的 Cookie，已取消'); return; }\n"
+        "  try {\n"
+        "    const res = await fetch(API + '/api/me/doubao/bind-cookie', {\n"
+        "      method: 'POST', headers: { 'Content-Type': 'text/plain' },\n"
+        "      body: JSON.stringify({ token: TOKEN, cookie })\n"
+        "    });\n"
+        "    const d = await res.json().catch(() => ({}));\n"
+        "    if (res.ok && d.ok) { console.log('RevGate 豆包绑定成功'); alert('RevGate 豆包绑定成功！可以关闭这个控制台，回到 RevGate 页面查看。'); }\n"
+        "    else { console.error('绑定失败', d); alert('绑定失败：' + (d.detail || JSON.stringify(d))); }\n"
+        "  } catch (e) { console.error(e); alert('绑定请求失败：' + e); }\n"
+        "})();"
+    )
+    return js
+
+
+@router.post("/me/doubao/bind-token")
+async def doubao_bind_token(request: Request, user: User = Depends(get_current_user)) -> dict:
+    """生成一次性「浏览器一键发送 Cookie」令牌，并返回可直接粘进豆包网页 DevTools 的脚本。"""
+    now = time.monotonic()
+    for k, v in list(_DB_BIND_TOKENS.items()):
+        if now - float(v.get("created", 0)) > DB_BIND_TOKEN_TTL:
+            _DB_BIND_TOKENS.pop(k, None)
+    token = secrets.token_urlsafe(24)
+    _DB_BIND_TOKENS[token] = {"user_id": user.id, "created": now, "done": False}
+    base = os.environ.get("REVGATE_PUBLIC_URL") or "https://revgate.gatsbyzz.site"
+    return {"token": token, "expires_in": int(DB_BIND_TOKEN_TTL), "script": _doubao_bind_script(token, base)}
+
+
+@router.get("/me/doubao/bind-token/{token}")
+async def doubao_bind_token_status(token: str, user: User = Depends(get_current_user)) -> dict:
+    ent = _DB_BIND_TOKENS.get(token)
+    if ent is None or ent.get("user_id") != user.id:
+        return {"status": "pending"}
+    if ent.get("done"):
+        return {"status": "done"}
+    if time.monotonic() - float(ent.get("created", 0)) > DB_BIND_TOKEN_TTL:
+        _DB_BIND_TOKENS.pop(token, None)
+        return {"status": "expired"}
+    return {"status": "pending"}
+
+
+async def _bind_cookie_with_token(request: Request, data: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    token = str(data.get("token") or "").strip()
+    cookie = str(data.get("cookie") or "").strip()
+    ms_token = str(data.get("ms_token") or "").strip()
+    ent = _DB_BIND_TOKENS.get(token)
+    if ent is None or ent.get("done"):
+        return 400, {"detail": "绑定令牌无效或已使用，请回到 RevGate 控制台重新生成脚本"}
+    if time.monotonic() - float(ent.get("created", 0)) > DB_BIND_TOKEN_TTL:
+        _DB_BIND_TOKENS.pop(token, None)
+        return 400, {"detail": "绑定令牌已过期（5 分钟有效），请回到 RevGate 控制台重新生成脚本"}
+    if not cookie:
+        return 400, {"detail": "脚本没有拿到 Cookie（页面可能未登录或缺少 sessionid）"}
+    if "sessionid=" not in cookie:
+        return 400, {"detail": "Cookie 里没有 sessionid，请在已登录的 www.doubao.com 页面运行脚本"}
+    db = request.app.state.db
+    async with db.session() as s:
+        user = await s.get(User, int(ent["user_id"]))
+    if user is None:
+        return 400, {"detail": "用户不存在"}
+    ch = await _upsert_doubao_channel(request, user, cookie, ms_token)
+    ent["done"] = True
+    ch_pub = _public_channel(ch)
+    return 200, {"ok": True, "method": "bind-token", "channel": ch_pub}
+
+
+@router.api_route("/me/doubao/bind-cookie", methods=["POST", "OPTIONS"])
+async def doubao_bind_cookie(request: Request):
+    """跨源（www.doubao.com 页面脚本）回传 Cookie：用一次性 token 鉴权，不走登录态，故意用 text/plain 避免预检。"""
+    from fastapi.responses import JSONResponse
+
+    if request.method == "OPTIONS":
+        return Response(status_code=204, headers=_CORS_ANY)
+    raw = await request.body()
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw else {}
+    except (ValueError, UnicodeDecodeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    status, body = await _bind_cookie_with_token(request, data)
+    return JSONResponse(status_code=status, content=body, headers=_CORS_ANY)
+
+
 _DB_QR_SESSIONS: dict[str, dict[str, Any]] = {}
 DB_QR_TTL = 180.0
 

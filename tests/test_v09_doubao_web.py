@@ -283,3 +283,52 @@ def test_doubao_qr_flow_binds_channel_automatically(client, monkeypatch):
     s2 = client.post("/api/me/doubao/qr/start").json()["session_id"]
     d = client.delete(f"/api/me/doubao/qr/{s2}")
     assert d.status_code == 200 and state["closed"] == 2
+
+
+# ---------------------------------------------------------------- 浏览器脚本一键回传
+def test_doubao_bind_token_script_roundtrip(app, client):
+    from fastapi.testclient import TestClient
+
+    # 跨源页面脚本调用时不带 RevGate 登录 Cookie：用无 cookie 的新客户端验证 token 鉴权
+    anon = TestClient(app)
+    from revgate_server import doubao_browser, routes_user
+
+    r = client.post("/api/auth/register", json={"username": "dbtok", "email": "dbtok@example.com", "password": "password123"})
+    assert r.status_code == 200, r.text
+
+    # 用当前 client 的登录态生成脚本（未登录会 401）
+    gen = client.post("/api/me/doubao/bind-token")
+    assert gen.status_code == 200, gen.text
+    data = gen.json()
+    token, script = data["token"], data["script"]
+    assert token and "bind-cookie" in script and "sessionid" in script and token in script
+
+    # 生成后状态为 pending
+    st = client.get(f"/api/me/doubao/bind-token/{token}").json()
+    assert st["status"] == "pending"
+
+    # 模拟在 doubao.com 页面执行脚本：text/plain 回传
+    cookie = "sessionid=tok-session-abcdef123456; ttwid=t-1; passport_csrf_token=csrf-1"
+    body = json.dumps({"token": token, "cookie": cookie})
+    # 先用错误的 sessionid 校验
+    bad = anon.post("/api/me/doubao/bind-cookie", content=json.dumps({"token": token, "cookie": "ttwid=abc"}), headers={"content-type": "text/plain"})
+    assert bad.status_code == 400 and "sessionid" in bad.json()["detail"]
+    assert bad.headers.get("access-control-allow-origin") == "*"
+
+    # token 仍然是 pending，可重试
+    ok = anon.post("/api/me/doubao/bind-cookie", content=body, headers={"content-type": "text/plain"})
+    assert ok.status_code == 200, ok.text
+    j = ok.json()
+    assert j["ok"] is True and j["method"] == "bind-token"
+    assert j["channel"]["type"] == "doubao-web"
+    assert "tok-session-abcdef123456" not in json.dumps(j)
+    assert ok.headers.get("access-control-allow-origin") == "*"
+
+    # 状态变 done，token 一次性
+    assert client.get(f"/api/me/doubao/bind-token/{token}").json()["status"] == "done"
+    again = anon.post("/api/me/doubao/bind-cookie", content=body, headers={"content-type": "text/plain"})
+    assert again.status_code == 400 and "已使用" in again.json()["detail"]
+
+    # OPTIONS 预检返回 204 + CORS
+    pre = client.options("/api/me/doubao/bind-cookie")
+    assert pre.status_code == 204 and pre.headers.get("access-control-allow-origin") == "*"

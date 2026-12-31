@@ -364,6 +364,19 @@
           <button class="btn btn-primary" id="dbQrBtn" type="button">获取登录二维码</button>
           <span id="dbQrHint" class="muted" style="margin-left:8px"></span>
         </div>
+        <div class="card" style="margin-bottom:16px">
+          <h3 style="margin:0 0 6px">用已登录的浏览器一键发送 <span class="chip" style="margin-left:6px">不新增设备</span></h3>
+          <p class="muted" style="margin:0 0 12px">直接复用你电脑上已经登录的 <span class="mono">www.doubao.com</span> 会话：生成脚本 → 在豆包网页标签页按 F12 打开 Console 粘贴回车 → 自动把 Cookie 发回来绑定。不会多一台设备，也不想扫码时用这个。</p>
+          <button class="btn" id="dbScriptBtn" type="button">生成一键绑定脚本</button>
+          <div id="dbScriptBox" class="hidden" style="margin-top:12px">
+            <textarea id="dbScriptText" rows="10" readonly style="width:100%;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.5"></textarea>
+            <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <button class="btn btn-primary btn-sm" id="dbScriptCopy" type="button">复制脚本</button>
+              <span id="dbScriptStatus" class="muted"></span>
+            </div>
+            <p class="muted" style="margin:8px 0 0">步骤：打开已登录的 <span class="mono">www.doubao.com</span> 标签页 → F12 → Console → 粘贴脚本按回车。如果弹窗提示读不到 sessionid（HttpOnly），从本页 F12 → Network → 任意请求 → Request Headers 复制整段 Cookie 粘进弹窗即可。</p>
+          </div>
+        </div>
         <details>
           <summary class="muted" style="cursor:pointer;margin-bottom:10px">或者手动粘贴 Cookie（备用，扫码不可用时）</summary>
           <div class="notice" style="margin-bottom:16px">在浏览器登录 <span class="mono">www.doubao.com</span> → F12 → Network → 点任意一条请求 → Request Headers 里复制整段 <span class="mono">Cookie</span>（必须含 <span class="mono">sessionid</span>）。绑定后可用的模型：<span class="mono">doubao-web</span>（快速回答）、<span class="mono">doubao-web-think</span>（深度思考），也提供了 <span class="mono">doubao</span> 与 <span class="mono">doubao-think</span> 两个别名。</div>
@@ -667,6 +680,7 @@ function switchPage(page) {
   if (page !== "deepseek" && typeof cancelQr === "function") cancelQr();
   if (page !== "workbuddy" && typeof cancelWbLogin === "function") cancelWbLogin();
   if (page !== "doubao" && typeof cancelDbQr === "function") cancelDbQr();
+  if (page !== "doubao" && typeof cancelDbScript === "function") cancelDbScript();
   document.querySelectorAll(".side .nav-item").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
   ["overview", "deepseek", "workbuddy", "doubao", "keys", "logs", "security", "channels", "users"].forEach((p) => {
     $("page-" + p).classList.toggle("hidden", p !== page);
@@ -1099,6 +1113,46 @@ async function loadDoubao() {
       </div>`;
   } catch (e) { $("dbBound").innerHTML = `<div class="card"><div class="empty"><div class="empty-title">加载失败</div><div class="empty-desc">${esc(e.message)}</div><button class="btn" onclick="loadDoubao()">重试</button></div></div>`; }
 }
+let DBSCRIPT = { token: null, timer: null };
+function stopDbScriptPolling() {
+  if (DBSCRIPT.timer) { clearInterval(DBSCRIPT.timer); DBSCRIPT.timer = null; }
+}
+function cancelDbScript() { stopDbScriptPolling(); DBSCRIPT.token = null; }
+async function genDbBindScript() {
+  stopDbScriptPolling();
+  const b = $("dbScriptBtn"); b.disabled = true; const old = b.textContent; b.textContent = "生成中…";
+  try {
+    const r = await api("/me/doubao/bind-token", { method: "POST" });
+    DBSCRIPT.token = r.token;
+    $("dbScriptText").value = r.script || "";
+    $("dbScriptBox").classList.remove("hidden");
+    $("dbScriptStatus").textContent = "等待你在豆包页面运行脚本…（5 分钟内有效）";
+    b.textContent = "重新生成脚本";
+    DBSCRIPT.timer = setInterval(async () => {
+      if (!DBSCRIPT.token) return;
+      try {
+        const st = await api(`/me/doubao/bind-token/${DBSCRIPT.token}`);
+        if (st.status === "done") {
+          stopDbScriptPolling();
+          $("dbScriptBox").classList.add("hidden");
+          toast("已收到你浏览器里的豆包 Cookie，自动绑定成功", 3600);
+          await loadDoubao();
+        } else if (st.status === "expired") {
+          stopDbScriptPolling();
+          $("dbScriptStatus").textContent = "脚本已过期，请点「重新生成脚本」";
+        }
+      } catch (e) { /* 忽略瞬时错误，下次再查 */ }
+    }, 2000);
+  } catch (e) {
+    toast("生成脚本失败: " + e.message, 4500);
+  } finally { b.disabled = false; b.textContent = old; }
+}
+$("dbScriptBtn").addEventListener("click", genDbBindScript);
+$("dbScriptCopy").addEventListener("click", () => {
+  const v = $("dbScriptText").value;
+  if (v) copyText(v, "脚本已复制，去 www.doubao.com 的 Console 粘贴运行");
+});
+
 let DBQR = { sid: null, timer: null, busy: false };
 function stopDbQrPolling() {
   if (DBQR.timer) { clearInterval(DBQR.timer); DBQR.timer = null; }

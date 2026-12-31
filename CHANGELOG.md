@@ -1,5 +1,15 @@
 # 变更日志
 
+## v0.9.2
+
+豆包渠道新增「已登录浏览器一键发送 Cookie」，直接复用你电脑上现有的豆包网页会话（不新增登录设备）：
+
+- 新增 `POST /api/me/doubao/bind-token`：登录用户生成一次性绑定令牌（5 分钟有效、只能用一次、仅本人可查），返回一段可直接粘进 `www.doubao.com` DevTools Console 的脚本；`GET /api/me/doubao/bind-token/{token}` 供控制台轮询绑定结果；
+- 新增 `POST/OPTIONS /api/me/doubao/bind-cookie`：供豆包页面里的脚本回传 Cookie（`text/plain` 简单请求免预检，CORS `*`），仅凭一次性 token 鉴权、不依赖 RevGate 登录态；校验含 `sessionid` 后自动创建/更新该用户的 `doubao-web` 渠道并标记 token 已用；
+- 脚本逻辑：优先读取当前页面 `document.cookie`；若 `sessionid` 为 HttpOnly 导致 JS 读不到，会弹窗让用户从 Network 复制整段 Cookie 粘贴，再自动回传；
+- 控制台「我的豆包」新增「用已登录的浏览器一键发送」卡片：生成脚本 → 复制到豆包网页 Console 运行 → 页面轮询到 done 后自动刷新为已绑定；手动粘贴 Cookie 表单仍保留为兜底；
+- 新增往返测试：token 生成/状态/错误 Cookie 校验/跨源无登录态回传/单次使用/OPTIONS 预检。
+
 ## v0.9.1
 
 豆包渠道支持「扫码一键获取登录态」，不用再手动 F12 复制 Cookie：
