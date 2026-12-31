@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# revgate.gatsbyzz.site 证书签发 + 443 站点启用（需先完成 DNS 解析：revgate A → 43.143.27.77，Cloudflare 灰云）
+# revgate.example.com 证书签发 + 443 站点启用（需先完成 DNS 解析：revgate A → <YOUR_SERVER_IP>，Cloudflare 灰云）
 # 幂等：证书已存在时会直接复用并重新安装配置；DNS 未生效时以退出码 2 结束（可被定时重试）
 # 用法：bash /opt/revgate/deploy/enable-revgate-https.sh
 set -euo pipefail
 
-DOMAIN=revgate.gatsbyzz.site
+DOMAIN="${REVGATE_DOMAIN:-revgate.example.com}"
 ACME=/root/.acme.sh/acme.sh
 DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p /var/www/acme /etc/nginx/ssl

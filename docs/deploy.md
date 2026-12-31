@@ -1,12 +1,12 @@
 # 服务器部署手册（Docker + Nginx HTTPS）
 
-面向「一台腾讯云/阿里云 Linux 服务器、已有 Nginx 在 80/443、用 Cloudflare 管 DNS」的部署方式。仓库自带 `Dockerfile`、`docker-compose.yml`、`deploy/` 三件套，按本文从零到 `https://revgate.gatsbyzz.site` 可用。
+面向「一台腾讯云/阿里云 Linux 服务器、已有 Nginx 在 80/443、用 Cloudflare 管 DNS」的部署方式。仓库自带 `Dockerfile`、`docker-compose.yml`、`deploy/` 三件套，按本文从零到 `https://revgate.example.com` 可用。
 
 ## 0. 拓扑
 
 ```
 客户端/浏览器
-   │  https://revgate.gatsbyzz.site  (Cloudflare DNS only → 服务器 43.143.27.77)
+   │  https://revgate.example.com  (Cloudflare DNS only → 服务器 <YOUR_SERVER_IP>)
    ▼
 Nginx :443  (deploy/nginx-revgate-ssl.conf，SSE 关缓冲、600s 读超时)
    │  http://127.0.0.1:8787
@@ -69,7 +69,7 @@ nginx -t && systemctl reload nginx
 
 ### 3.2 DNS（Cloudflare 控制台，无 API 凭据只能手动）
 
-在 `gatsbyzz.site` 区域添加记录：类型 `A`，名称 `revgate`，内容 `43.143.27.77`，代理状态 **DNS only（灰云）**。等 `getent hosts revgate.gatsbyzz.site` 返回 IP。
+在 你的域名 区域添加记录：类型 `A`，名称 `revgate`，内容 `<YOUR_SERVER_IP>`，代理状态 **DNS only（灰云）**。等 `getent hosts revgate.example.com` 返回 IP。
 
 ### 3.3 签发证书并切 HTTPS（幂等，可定时重试）
 
@@ -77,7 +77,7 @@ nginx -t && systemctl reload nginx
 bash /opt/revgate/deploy/enable-revgate-https.sh   # 退出码 2 = DNS 还没生效
 ```
 
-脚本做四件事：`acme.sh --issue -w /var/www/acme --keylength ec-384`（HTTP-01；证书已存在则跳过签发）→ `--install-cert` 写到 `/etc/nginx/ssl/revgate.gatsbyzz.site_bundle.pem` + `.key` 并挂 reload → 把 `deploy/nginx-revgate-ssl.conf` 装到 `sites-available/revgate` → `nginx -t && systemctl reload nginx`。
+脚本做四件事：`acme.sh --issue -w /var/www/acme --keylength ec-384`（HTTP-01；证书已存在则跳过签发）→ `--install-cert` 写到 `/etc/nginx/ssl/revgate.example.com_bundle.pem` + `.key` 并挂 reload → 把 `deploy/nginx-revgate-ssl.conf` 装到 `sites-available/revgate` → `nginx -t && systemctl reload nginx`。
 
 DNS 还没加时，用 `deploy/auto-https.sh` 定时等：DNS 未生效时静默跳过；一旦解析生效自动执行 `enable-revgate-https.sh`（签发 → 装证书 → 切 HTTPS → reload），成功后自删这条 cron；DNS 生效后最多尝试 6 次（避免触发 Let's Encrypt 失败验证限速）并写日志 `/var/log/revgate-https.log`。
 
@@ -91,14 +91,14 @@ tail -f /var/log/revgate-https.log   # 观察是否切到 HTTPS
 ```bash
 docker compose ps                                                # Up (healthy)
 docker compose exec revgate python -c "import wasmtime; print('wasmtime ok')"
-curl -s https://revgate.gatsbyzz.site/healthz                    # {"ok":true}（证书未签前用 http）
-curl -sN https://revgate.gatsbyzz.site/v1/chat/completions -H "Authorization: Bearer sk-rev-..." \
+curl -s https://revgate.example.com/healthz                    # {"ok":true}（证书未签前用 http）
+curl -sN https://revgate.example.com/v1/chat/completions -H "Authorization: Bearer sk-rev-..." \
   -H "Content-Type: application/json" -d '{"model":"deepseek-chat","stream":true,"messages":[{"role":"user","content":"你好"}]}'
 ```
 
 ## 4. 初始配置（管理台）
 
-1. 打开 `https://revgate.gatsbyzz.site/admin`，输入 `.env` 里的 `REVGATE_ADMIN_TOKEN`。
+1. 打开 `https://revgate.example.com/admin`，输入 `.env` 里的 `REVGATE_ADMIN_TOKEN`。
 2. 「渠道」→ 新增 `deepseek-web` 渠道（B 主）：
    - 优先级 `1`，配置 JSON：`{"user_token":"<浏览器 localStorage.userToken 的 value>","pow_wasm":"/app/data/sha3_wasm_bg.wasm","models":["web-deepseek","web-deepseek-think","web-deepseek-search","web-deepseek-search-think","web-deepseek-pro"]}`
    - 模型映射：`{"deepseek-chat":"web-deepseek-think","deepseek-reasoner":"web-deepseek-pro"}`
@@ -147,5 +147,5 @@ cp /opt/revgate/data/revgate.bak /root/backups/revgate/revgate-$(date +%F-%H%M).
 | 容器重启循环，日志 `unable to open database file` | `data/` 属主不对：`chown -R 10001:10001 /opt/revgate/data` |
 | 管理台能开但 502 | 容器没起或宿主端口不是 8787：核对 `.env` 的 `REVGATE_BIND` 与 Nginx `proxy_pass` |
 | SSE 流式被攒成一坨才返回 | Nginx 缺 `proxy_buffering off` / `X-Accel-Buffering no`，用 `deploy/nginx-revgate-ssl.conf` 覆盖 |
-| `enable-revgate-https.sh` 退出码 2 | DNS 未生效：Cloudflare 加 `revgate A 43.143.27.77`（灰云）后再跑 |
+| `enable-revgate-https.sh` 退出码 2 | DNS 未生效：Cloudflare 加 `revgate A <YOUR_SERVER_IP>`（灰云）后再跑 |
 | 管理台 401 | 口令是 `.env` 里的 `REVGATE_ADMIN_TOKEN`（不是 config.yaml 里的占位值，环境变量优先） |

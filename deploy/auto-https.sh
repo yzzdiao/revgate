@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# 定时重试包装：等 revgate.gatsbyzz.site 的 DNS 生效后自动执行 enable-revgate-https.sh，成功后把本 cron 删掉。
+# 定时重试包装：等 revgate.example.com 的 DNS 生效后自动执行 enable-revgate-https.sh，成功后把本 cron 删掉。
 # 安装（一次性）：
 #   (crontab -l 2>/dev/null; echo '*/3 * * * * bash /opt/revgate/deploy/auto-https.sh >/dev/null 2>&1') | crontab -
 # 说明：DNS 未生效时静默退出（不计入重试次数）；DNS 生效后最多尝试 6 次（避免触发 Let's Encrypt 失败验证限速）。
-DOMAIN=revgate.gatsbyzz.site
+DOMAIN="${REVGATE_DOMAIN:-revgate.example.com}"
 LOG=/var/log/revgate-https.log
 ATT=/opt/revgate/.https-attempts
 
