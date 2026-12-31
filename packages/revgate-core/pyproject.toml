@@ -1,6 +1,6 @@
 [project]
 name = "revgate-core"
-version = "0.8.8"
+version = "0.8.9"
 description = "RevGate 核心：适配器协议、渠道/令牌/日志模型、负载均衡与失败切换、心跳巡检"
 requires-python = ">=3.11"
 dependencies = [

@@ -37,7 +37,8 @@ def test_load_secret_key_persists_file(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_refresher_logs_in_and_writes_new_token(tmp_path, monkeypatch):
+async def test_refresher_does_not_password_relogin(tmp_path, monkeypatch):
+    """token 过期且会话存档救不回：不再用账密自动重登（密码登录会把同账号手机端挤下线），只提示去控制台扫码。"""
     from revgate_core import AppConfig, Database, DatabaseConfig
     from revgate_server import deepseek_auth
     from revgate_server.deepseek_auth import DeepSeekTokenRefresher, encrypt_password, load_secret_key
@@ -55,7 +56,7 @@ async def test_refresher_logs_in_and_writes_new_token(tmp_path, monkeypatch):
             type="deepseek-web",
             config=json.dumps({
                 "user_token": "old-token",
-                "login_email": "me@example.com",
+                "login_account": "17398373128",
                 "login_password": encrypt_password("pw-123", key),
             }),
             models='["deepseek-chat"]',
@@ -67,29 +68,20 @@ async def test_refresher_logs_in_and_writes_new_token(tmp_path, monkeypatch):
         await s.commit()
         cid = ch.id
 
-    seen = {}
+    async def boom(*a, **k):
+        raise AssertionError("不应自动用密码重登（会把手机端挤下线）")
 
-    async def fake_login(email, password):
-        seen["email"] = email
-        seen["password"] = password
-        return "new-token"
+    monkeypatch.setattr(deepseek_auth, "deepseek_password_login", boom)
+    monkeypatch.setattr(deepseek_auth.deepseek_browser, "login_with_password", boom)
 
-    async def fake_validate(token):
-        return None
-
-    monkeypatch.setattr(deepseek_auth, "deepseek_password_login", fake_login)
-    monkeypatch.setattr(deepseek_auth, "deepseek_validate_token", fake_validate)
-
-    refresher = DeepSeekTokenRefresher(db, key)
+    refresher = DeepSeekTokenRefresher(db, key, config=cfg, min_interval=0)
     ok, info = await refresher.refresh(cid)
-    assert ok and info == "refreshed"
-    assert seen == {"email": "me@example.com", "password": "pw-123"}
+    assert (ok, info) == (False, "manual_relogin_required")
     async with db.session() as s:
         ch2 = await s.get(Channel, cid)
         cfg2 = json.loads(ch2.config)
-        assert cfg2["user_token"] == "new-token"
-        assert cfg2["login_email"] == "me@example.com"  # 凭据保留
-        assert ch2.healthy is True and ch2.fail_count == 0 and ch2.last_error is None
+        assert cfg2["user_token"] == "old-token"
+        assert "扫码" in (ch2.last_error or "")
     await db.dispose()
 
 
@@ -208,7 +200,7 @@ def _login_user(c):
 
 
 def test_bind_with_password_saves_encrypted_credentials_and_masks_them(client, monkeypatch):
-    """账密绑定：保存 login_email + 加密密码，接口返回里看不到密码密文，auto_refresh=True。"""
+    """账密绑定：保存 login_email + 加密密码，接口返回里看不到密码密文；auto_refresh 恒为 False（已停用密码重登）。"""
     from revgate_server import deepseek_auth, routes_user
 
     _login_user(client)
@@ -241,7 +233,7 @@ def test_bind_with_password_saves_encrypted_credentials_and_masks_them(client, m
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["method"] == "password"
-    assert body["channel"]["auto_refresh"] is True
+    assert body["channel"]["auto_refresh"] is False  # 已停用密码自动重登（会挤掉手机端）
     assert "login_password" not in body["channel"]["config"]
     assert body["channel"]["config"]["user_token"] != "tok-from-password"  # 对外遮盖
 
@@ -252,7 +244,7 @@ def test_bind_with_password_saves_encrypted_credentials_and_masks_them(client, m
     monkeypatch.setattr(routes_user, "deepseek_validate_token", fake_validate2)
     r2 = client.post("/api/me/deepseek/login", json={"user_token": "pasted-token-1234567890"})
     assert r2.status_code == 200, r2.text
-    assert r2.json()["channel"]["auto_refresh"] is True
+    assert r2.json()["channel"]["auto_refresh"] is False
 
     # 数据库里确认：密文可解密回原密码，且 user_token 是新粘贴的
     import asyncio  # noqa: F401
@@ -415,7 +407,7 @@ def test_bind_with_password_mfa_flow_and_state_saved(client, monkeypatch):
     assert ok.status_code == 200, ok.text
     out = ok.json()
     assert out["ok"] is True and out["method"] == "password"
-    assert out["channel"]["auto_refresh"] is True
+    assert out["channel"]["auto_refresh"] is False  # 已停用密码自动重登（会挤掉手机端）
     assert out["channel"]["config"]["login_account"] == "17398373128"
     assert sid not in routes_user._PWD_SESSIONS
 

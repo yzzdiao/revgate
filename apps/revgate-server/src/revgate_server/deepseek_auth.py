@@ -291,39 +291,15 @@ class DeepSeekTokenRefresher:
                     log.info("deepseek 自动续期成功（浏览器会话） channel=%s", channel_id)
                     return True, "refreshed"
 
-            # 2) 用保存的账密在「干净」浏览器上下文里重新登录（不能带存档：已登录状态打开 /sign_in 会直接跳首页，找不到密码登录表单；
-            #    有时会要短信验证 → 需要用户回来点一次）
-            try:
-                res = await deepseek_browser.login_with_password(None, account, password)
-            except Exception as e:  # noqa: BLE001
-                res = {"status": "error", "message": f"浏览器登录异常: {e}"}
-            if res.get("status") == "ok" and res.get("token"):
-                await self._save_token(channel_id, res["token"])
-                if res.get("state"):
-                    save_state_file(self.config, channel_id, res["state"])
-                self._last_ok[channel_id] = time.monotonic()
-                log.info("deepseek 自动续期成功（浏览器密码登录） channel=%s", channel_id)
-                return True, "refreshed"
-            if res.get("status") == "mfa":
-                await self._record_error(channel_id, "自动续期需要短信验证码：请到控制台「我的 DeepSeek」重新登录一次")
-                return False, "mfa_required"
-
-            # 3) 兜底：iOS 登录接口（随机 device_id 可能被风控 RISK_DEVICE_DETECTED）
-            try:
-                token = await deepseek_password_login(account, password)
-            except DeepSeekLoginError as e:
-                msg = str(e)
-                bmsg = str(res.get("message") or "")
-                detail = f"{msg}（浏览器登录：{bmsg}）" if bmsg else msg
-                log.warning("deepseek 自动续期失败 channel=%s: %s", channel_id, detail)
-                await self._record_error(channel_id, f"自动续期失败：{detail}")
-                return False, detail
-            if not token:
-                return False, "empty_token"
-            await self._save_token(channel_id, token)
-            self._last_ok[channel_id] = time.monotonic()
-            log.info("deepseek 自动续期成功 channel=%s account=%s", channel_id, account)
-            return True, "refreshed"
+            # 2) 不再用账密自动重登：DeepSeek 网页版是「账号级单会话」，密码登录会把同一账号的手机 App 等
+            #    已登录端挤下线（用户实测），且重登大概率还要短信 MFA，无法无人值守。
+            #    会话存档也救不回来时，只提示用户去控制台用微信扫码重登（扫码是授权式登录，不会踢手机端）。
+            log.info("deepseek 会话存档已失效，需手动重登 channel=%s（已停用密码自动重登，避免挤掉手机端）", channel_id)
+            await self._record_error(
+                channel_id,
+                "DeepSeek 登录态已失效：请到控制台「我的 DeepSeek」重新扫码登录（微信扫码是授权登录，不会把你手机端挤下线）",
+            )
+            return False, "manual_relogin_required"
 
     async def _save_token(self, channel_id: int, token: str) -> None:
         async with self.db.session() as s:

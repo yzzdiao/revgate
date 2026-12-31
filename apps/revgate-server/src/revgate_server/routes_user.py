@@ -555,7 +555,9 @@ def _public_channel(c: Channel) -> dict:
     if cfg.get("user_token"):
         t = str(cfg["user_token"])
         cfg["user_token"] = t[:10] + "..." + t[-4:] if len(t) > 16 else "***"
-    auto_refresh = bool(cfg.pop("login_password", None))
+    cfg.pop("login_password", None)
+    # 已停用密码自动重登（密码登录会把同账号手机端挤下线）；token 失效需在控制台重新扫码
+    auto_refresh = False
     return {
         "id": c.id,
         "name": c.name,
