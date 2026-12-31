@@ -354,14 +354,27 @@
       </div>
       <div id="dbBound"></div>
       <div id="dbBindArea">
-        <div class="notice" style="margin-bottom:16px">豆包网页版用你浏览器里的<b>登录 Cookie</b>接入：在浏览器登录 <span class="mono">www.doubao.com</span> → F12 → Network → 点任意一条请求 → Request Headers 里复制整段 <span class="mono">Cookie</span>（必须含 <span class="mono">sessionid</span>）。绑定后可用的模型：<span class="mono">doubao-web</span>（快速回答）、<span class="mono">doubao-web-think</span>（深度思考），也提供了 <span class="mono">doubao</span> 与 <span class="mono">doubao-think</span> 两个别名。Cookie 失效时到本页重新粘贴一次即可。</div>
-        <form class="method" id="dbCookieForm">
-          <h3>粘贴豆包网页版 Cookie</h3>
-          <p>建议连同 <span class="mono">ttwid</span>、<span class="mono">passport_csrf_token</span> 一起整段复制；只贴 <span class="mono">sessionid</span> 的值也可以。</p>
-          <div class="field"><label for="dbCookie">Cookie</label><textarea id="dbCookie" rows="4" placeholder="sessionid=...; ttwid=...; passport_csrf_token=..."></textarea></div>
-          <div class="field"><label for="dbMsToken">msToken（可选）</label><input id="dbMsToken" type="text" autocomplete="off" placeholder="留空则自动从 Cookie 里取" /></div>
-          <button class="btn btn-primary" type="submit" id="dbBindBtn">绑定豆包</button>
-        </form>
+        <div class="card" style="margin-bottom:16px">
+          <h3 style="margin:0 0 6px">扫码登录豆包 <span class="chip chip-ok" style="margin-left:6px">推荐 · 一键获取</span></h3>
+          <p class="muted" style="margin:0 0 12px">点下面按钮，服务器会用无头浏览器打开豆包登录页并截出二维码；用手机<b>豆包 App</b>（或飞书 App）扫一扫确认，扫完自动绑定，不用再去 F12 找 Cookie。</p>
+          <div id="dbQrBox" class="hidden" style="text-align:center;margin:12px 0">
+            <img id="dbQrImg" alt="豆包登录二维码" style="width:300px;max-width:100%;border:1px solid var(--line);border-radius:12px" />
+            <div id="dbQrStatus" class="muted" style="margin-top:8px">等待扫码…</div>
+          </div>
+          <button class="btn btn-primary" id="dbQrBtn" type="button">获取登录二维码</button>
+          <span id="dbQrHint" class="muted" style="margin-left:8px"></span>
+        </div>
+        <details>
+          <summary class="muted" style="cursor:pointer;margin-bottom:10px">或者手动粘贴 Cookie（备用，扫码不可用时）</summary>
+          <div class="notice" style="margin-bottom:16px">在浏览器登录 <span class="mono">www.doubao.com</span> → F12 → Network → 点任意一条请求 → Request Headers 里复制整段 <span class="mono">Cookie</span>（必须含 <span class="mono">sessionid</span>）。绑定后可用的模型：<span class="mono">doubao-web</span>（快速回答）、<span class="mono">doubao-web-think</span>（深度思考），也提供了 <span class="mono">doubao</span> 与 <span class="mono">doubao-think</span> 两个别名。</div>
+          <form class="method" id="dbCookieForm">
+            <h3>粘贴豆包网页版 Cookie</h3>
+            <p>建议连同 <span class="mono">ttwid</span>、<span class="mono">passport_csrf_token</span> 一起整段复制；只贴 <span class="mono">sessionid</span> 的值也可以。</p>
+            <div class="field"><label for="dbCookie">Cookie</label><textarea id="dbCookie" rows="4" placeholder="sessionid=...; ttwid=...; passport_csrf_token=..."></textarea></div>
+            <div class="field"><label for="dbMsToken">msToken（可选）</label><input id="dbMsToken" type="text" autocomplete="off" placeholder="留空则自动从 Cookie 里取" /></div>
+            <button class="btn btn-primary" type="submit" id="dbBindBtn">绑定豆包</button>
+          </form>
+        </details>
       </div>
     </section>
 
@@ -653,6 +666,7 @@ document.querySelector(".side").addEventListener("click", (e) => {
 function switchPage(page) {
   if (page !== "deepseek" && typeof cancelQr === "function") cancelQr();
   if (page !== "workbuddy" && typeof cancelWbLogin === "function") cancelWbLogin();
+  if (page !== "doubao" && typeof cancelDbQr === "function") cancelDbQr();
   document.querySelectorAll(".side .nav-item").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
   ["overview", "deepseek", "workbuddy", "doubao", "keys", "logs", "security", "channels", "users"].forEach((p) => {
     $("page-" + p).classList.toggle("hidden", p !== page);
@@ -1057,6 +1071,7 @@ async function loadDoubao() {
       return;
     }
     $("dbBindArea").classList.add("hidden");
+    if (typeof stopDbQrPolling === "function") stopDbQrPolling();
     const cfg = ch.config || {};
     const statusChip = !ch.enabled ? `<span class="chip chip-off">已停用</span>`
       : ch.healthy ? `<span class="chip chip-ok">正常</span>`
@@ -1084,6 +1099,70 @@ async function loadDoubao() {
       </div>`;
   } catch (e) { $("dbBound").innerHTML = `<div class="card"><div class="empty"><div class="empty-title">加载失败</div><div class="empty-desc">${esc(e.message)}</div><button class="btn" onclick="loadDoubao()">重试</button></div></div>`; }
 }
+let DBQR = { sid: null, timer: null, busy: false };
+function stopDbQrPolling() {
+  if (DBQR.timer) { clearInterval(DBQR.timer); DBQR.timer = null; }
+  DBQR.sid = null; DBQR.busy = false;
+}
+async function cancelDbQr() {
+  const sid = DBQR.sid;
+  stopDbQrPolling();
+  if (sid) { try { await api(`/me/doubao/qr/${sid}`, { method: "DELETE" }); } catch {} }
+}
+function resetDbQrBox() {
+  $("dbQrBox").classList.add("hidden");
+  $("dbQrImg").removeAttribute("src");
+  $("dbQrStatus").textContent = "等待扫码…";
+  const b = $("dbQrBtn"); b.disabled = false; b.textContent = "获取登录二维码";
+  $("dbQrHint").textContent = "";
+}
+async function startDbQr() {
+  const b = $("dbQrBtn");
+  $("dbQrHint").textContent = "";
+  b.disabled = true; b.textContent = "正在打开豆包登录页…";
+  stopDbQrPolling();
+  try {
+    const r = await api("/me/doubao/qr/start", { method: "POST" });
+    if (!r.session_id) throw new Error("服务器没有返回二维码会话");
+    DBQR.sid = r.session_id;
+    if (r.qr) { $("dbQrImg").src = r.qr; $("dbQrBox").classList.remove("hidden"); }
+    $("dbQrStatus").textContent = "请用手机豆包 App 扫码并在手机上确认登录…";
+    b.textContent = "重新获取二维码";
+    b.disabled = false;
+    DBQR.timer = setInterval(async () => {
+      if (!DBQR.sid || DBQR.busy) return;
+      DBQR.busy = true;
+      try {
+        const p = await api(`/me/doubao/qr/${DBQR.sid}`);
+        if (p.status === "done") {
+          stopDbQrPolling();
+          $("dbQrBox").classList.add("hidden");
+          toast("扫码成功，已自动绑定豆包账号", 3600);
+          await loadDoubao();
+        } else if (p.status === "expired") {
+          stopDbQrPolling();
+          $("dbQrStatus").textContent = "二维码已过期，请点「重新获取二维码」";
+          $("dbQrBtn").textContent = "重新获取二维码";
+        } else if (p.qr) {
+          $("dbQrImg").src = p.qr;
+        }
+      } catch (e) {
+        // 404 表示会话已结束（超时/被清理）
+        stopDbQrPolling();
+        $("dbQrStatus").textContent = "二维码会话已结束，请重新获取";
+        $("dbQrBtn").textContent = "重新获取二维码";
+      } finally { DBQR.busy = false; }
+    }, 2500);
+  } catch (e) {
+    b.disabled = false; b.textContent = "获取登录二维码";
+    $("dbQrHint").textContent = "启动失败：" + e.message;
+    toast("启动豆包扫码失败: " + e.message, 5000);
+  }
+}
+$("dbQrBtn").addEventListener("click", () => {
+  if (DBQR.sid) cancelDbQr();
+  startDbQr();
+});
 $("dbCookieForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const cookie = $("dbCookie").value.trim();

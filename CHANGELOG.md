@@ -1,5 +1,14 @@
 # 变更日志
 
+## v0.9.1
+
+豆包渠道支持「扫码一键获取登录态」，不用再手动 F12 复制 Cookie：
+
+- 新增 `doubao_browser.py`：服务端无头 Chromium 打开 `www.doubao.com/chat/`，关掉营销下载弹窗、点击右上角「登录」弹出登录框（二维码在右侧），勾选「已阅读并同意」后把登录弹层截图返回前端；轮询浏览器上下文 Cookie，出现 `sessionid` 后自动拼出整段 doubao.com Cookie；
+- 新增接口 `POST /api/me/doubao/qr/start`、`GET /api/me/doubao/qr/{sid}`（pending/expired/done，扫完自动调用 `_upsert_doubao_channel` 绑定）、`DELETE /api/me/doubao/qr/{sid}`（取消并关闭浏览器）；会话 TTL 180 秒，同一用户重复获取会自动清理旧会话；
+- 控制台「我的豆包」页新增「扫码登录豆包（推荐 · 一键获取）」卡片：按钮获取二维码 → 手机豆包 App 扫码确认 → 自动绑定并刷新页面；原手动粘贴 Cookie 表单收进「或者手动粘贴 Cookie（备用）」折叠区；离开页面/取消会自动清理后台浏览器；
+- 新增扫码流程测试（Mock 浏览器引擎：pending → 扫码后 done 自动建渠道并脱敏、会话销毁、取消关闭）。
+
 ## v0.9.0
 
 新增「豆包网页版」渠道（`doubao-web`）：把豆包网页账号变成网关里的一路 API，控制台「我的豆包」粘贴 Cookie 即可绑定：

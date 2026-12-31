@@ -231,3 +231,55 @@ def test_doubao_bind_endpoint_creates_channel_and_masks_cookie(client):
     db_ch = [c for c in chs if c["type"] == "doubao-web"][0]
     assert db_ch["name"] == "doubao-dbuser"
     assert db_ch["config"]["cookie"] == "sessionid=...5678"
+
+
+# ---------------------------------------------------------------- 扫码一键获取
+def test_doubao_qr_flow_binds_channel_automatically(client, monkeypatch):
+    from revgate_server import doubao_browser, routes_user
+
+    r = client.post("/api/auth/register", json={"username": "dbqr", "email": "dbqr@example.com", "password": "password123"})
+    assert r.status_code == 200, r.text
+
+    state = {"closed": 0}
+
+    async def fake_launch():
+        return {"page": object()}
+
+    async def fake_qr(engine):
+        return "data:image/png;base64,AAAA"
+
+    async def fake_read(engine):
+        return state.get("cookie", "")
+
+    async def fake_close(engine):
+        state["closed"] += 1
+
+    monkeypatch.setattr(doubao_browser, "launch_login", fake_launch)
+    monkeypatch.setattr(doubao_browser, "capture_qr", fake_qr)
+    monkeypatch.setattr(doubao_browser, "read_cookie_header", fake_read)
+    monkeypatch.setattr(doubao_browser, "close_engine", fake_close)
+
+    start = client.post("/api/me/doubao/qr/start")
+    assert start.status_code == 200, start.text
+    sid = start.json()["session_id"]
+    assert start.json()["qr"].startswith("data:image/png;base64,")
+
+    p1 = client.get(f"/api/me/doubao/qr/{sid}")
+    assert p1.status_code == 200 and p1.json()["status"] == "pending"
+
+    # 模拟用户用豆包 App 扫码后浏览器出现 sessionid cookie
+    state["cookie"] = "sessionid=qr-session-abcdef123456; ttwid=t-9; passport_csrf_token=csrf-9"
+    p2 = client.get(f"/api/me/doubao/qr/{sid}")
+    body = p2.json()
+    assert body["status"] == "done"
+    ch = body["channel"]
+    assert ch["type"] == "doubao-web" and "doubao-web-think" in ch["models"]
+    assert "qr-session-abcdef123456" not in json.dumps(body)
+    assert state["closed"] == 1
+    # 会话用一次即销毁
+    assert client.get(f"/api/me/doubao/qr/{sid}").status_code == 404
+
+    # 取消流程
+    s2 = client.post("/api/me/doubao/qr/start").json()["session_id"]
+    d = client.delete(f"/api/me/doubao/qr/{s2}")
+    assert d.status_code == 200 and state["closed"] == 2

@@ -37,6 +37,7 @@ from revgate_core import (
 from revgate_core.models import utcnow
 
 from . import deepseek_browser as dsb
+from . import doubao_browser as dbb
 from .workbuddy_auth import (
     workbuddy_fetch_models,
     workbuddy_poll_login,
@@ -1306,6 +1307,60 @@ async def doubao_bind(request: Request, body: dict, user: User = Depends(get_cur
         cookie = f"sessionid={cookie}"
     ch = await _upsert_doubao_channel(request, user, cookie, ms_token)
     return {"ok": True, "method": "cookie", "channel": _public_channel(ch)}
+
+
+_DB_QR_SESSIONS: dict[str, dict[str, Any]] = {}
+DB_QR_TTL = 180.0
+
+
+async def _db_qr_cleanup_user(user_id: int) -> None:
+    for sid, sess in list(_DB_QR_SESSIONS.items()):
+        if sess.get("user_id") == user_id:
+            _DB_QR_SESSIONS.pop(sid, None)
+            await dbb.close_engine(sess.get("engine"))
+
+
+@router.post("/me/doubao/qr/start")
+async def doubao_qr_start(request: Request, user: User = Depends(get_current_user)) -> dict:
+    """一键获取：服务端无头浏览器打开豆包登录弹层，截图二维码给前端展示。"""
+    await _db_qr_cleanup_user(user.id)
+    try:
+        engine = await dbb.launch_login()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"启动无头浏览器失败: {e}") from e
+    sid = secrets.token_urlsafe(18)
+    _DB_QR_SESSIONS[sid] = {"id": sid, "user_id": user.id, "created": time.monotonic(), "engine": engine}
+    qr = await dbb.capture_qr(engine)
+    return {"session_id": sid, "qr": qr, "expires_in": int(DB_QR_TTL)}
+
+
+@router.get("/me/doubao/qr/{session_id}")
+async def doubao_qr_poll(request: Request, session_id: str, user: User = Depends(get_current_user)) -> dict:
+    sess = _DB_QR_SESSIONS.get(session_id)
+    if sess is None or sess.get("user_id") != user.id:
+        raise HTTPException(status_code=404, detail="二维码会话不存在或已结束，请重新获取")
+    if time.monotonic() - sess["created"] > DB_QR_TTL:
+        _DB_QR_SESSIONS.pop(session_id, None)
+        await dbb.close_engine(sess.get("engine"))
+        return {"status": "expired"}
+    engine = sess["engine"]
+    cookie = await dbb.read_cookie_header(engine)
+    if cookie:
+        _DB_QR_SESSIONS.pop(session_id, None)
+        # 扫码完成后浏览器之前有自动弹出的下载/引导，直接关掉
+        await dbb.close_engine(engine)
+        ch = await _upsert_doubao_channel(request, user, cookie)
+        return {"status": "done", "channel": _public_channel(ch)}
+    qr = await dbb.capture_qr(engine)
+    return {"status": "pending", "qr": qr}
+
+
+@router.delete("/me/doubao/qr/{session_id}")
+async def doubao_qr_cancel(request: Request, session_id: str, user: User = Depends(get_current_user)) -> dict:
+    sess = _DB_QR_SESSIONS.pop(session_id, None)
+    if sess is not None and sess.get("user_id") == user.id:
+        await dbb.close_engine(sess.get("engine"))
+    return {"ok": True}
 
 
 @router.post("/me/channels/{channel_id}/test")

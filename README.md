@@ -31,7 +31,7 @@
 
 - **DeepSeek 网页版**：日常对话无限聊，绑上后直接当 `deepseek-chat` 用；
 - **腾讯 WorkBuddy**：账号自带免费额度，还送 42+ 个模型（DeepSeek-V4.1-Flash、GLM-5.4、Kimi-K3.1-Pro、MiniMax-M4、混元……），**原生支持工具调用与思考流**；
-- **豆包（内置网页版适配器）**：控制台「我的豆包」粘贴豆包网页版登录 Cookie 即接入，`doubao-web` 快速回答 / `doubao-web-think` 深度思考；**Muse 等**用 `openai-compat` 接你自己的 Key 或网关，或按 [docs/adapter-guide.md](docs/adapter-guide.md) 写个新适配器，**热加载即生效**；
+- **豆包（内置网页版适配器）**：控制台「我的豆包」用手机豆包 App 扫码一键获取登录态（或手动粘贴 Cookie）即接入，`doubao-web` 快速回答 / `doubao-web-think` 深度思考；**Muse 等**用 `openai-compat` 接你自己的 Key 或网关，或按 [docs/adapter-guide.md](docs/adapter-guide.md) 写个新适配器，**热加载即生效**；
 - 不够时再叠一个 DeepSeek 官方 API 渠道兜底，同一模型名多渠道按优先级自动切换。
 
 > 一句话：**模型来源是你自己的账号，API 出口是你自己的服务器，Key 是你自己发的。**
@@ -68,7 +68,7 @@ RevGate 是一个自建、可插拔、支持 **OpenAI / Anthropic 双协议** �
 | `deepseek-web` | DeepSeek 网页版逆向（chat.deepseek.com） | 纯对话 | `userToken` + 本地 wasm 解 PoW + SSE 增量 + 多轮会话复用，深度思考 / 联网搜索 / 专家模式 |
 | `deepseek` | DeepSeek 官方 API | ✅ / ✅ | 官方 Key 直连，支持 `thinking` ↔ `reasoning_content` |
 | `workbuddy` | 腾讯 WorkBuddy（workbuddy.cn） | ✅ / ✅ | OAuth 插件授权登录 + 自动续期；API Key 兜底；原生 function calling；一账号 42+ 模型 |
-| `doubao-web` | 豆包网页版逆向（www.doubao.com） | 纯对话（思考流）/ 工具调用提示词模拟 | Cookie（`sessionid`）直连 SSE；深度思考开关（`doubao-web-think`）；一账号无限对话 |
+| `doubao-web` | 豆包网页版逆向（www.doubao.com） | 纯对话（思考流）/ 工具调用提示词模拟 | 控制台扫码一键绑定（自动取 Cookie）、Cookie 直连 SSE；深度思考开关（`doubao-web-think`）；一账号无限对话 |
 | `openai-compat` | 任意 OpenAI 兼容上游 | ✅ / ✅ | 透传；Muse、OneAPI、NewAPI、vLLM、Ollama 都能接 |
 | `mock-echo` | 本地回显 | — | 本地联调与测试 |
 
