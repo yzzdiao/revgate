@@ -53,7 +53,7 @@ def test_captcha_round_then_sms_sent(client, monkeypatch):
     monkeypatch.setattr(routes_user.dsb, "click_captcha_point", fake_click)
     monkeypatch.setattr(routes_user.dsb, "close_engine", fake_close)
 
-    r = client.post("/api/me/deepseek/login", json={"account": "17398373128", "password": "pw"})
+    r = client.post("/api/me/deepseek/login", json={"account": "13800138000", "password": "pw"})
     assert r.status_code == 200, r.text
     b = r.json()
     assert b["need_mfa"] is True and b["session_id"]

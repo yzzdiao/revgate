@@ -56,7 +56,7 @@ async def test_refresher_does_not_password_relogin(tmp_path, monkeypatch):
             type="deepseek-web",
             config=json.dumps({
                 "user_token": "old-token",
-                "login_account": "17398373128",
+                "login_account": "13800138000",
                 "login_password": encrypt_password("pw-123", key),
             }),
             models='["deepseek-chat"]',
@@ -385,11 +385,11 @@ def test_bind_with_password_mfa_flow_and_state_saved(client, monkeypatch):
     monkeypatch.setattr(routes_user.dsb, "close_engine", fake_close)
     monkeypatch.setattr(routes_user.dsb, "get_storage_state", fake_state)
 
-    r = c.post("/api/me/deepseek/login", json={"account": "17398373128", "password": "pw-1"})
+    r = c.post("/api/me/deepseek/login", json={"account": "13800138000", "password": "pw-1"})
     assert r.status_code == 200, r.text
     b = r.json()
     assert b["ok"] is False and b["need_mfa"] is True and b["session_id"]
-    assert b["account_hint"] == "+86 173****3128"
+    assert b["account_hint"] == "+86 138****8000"
     assert calls["sent"] == 1
     sid = b["session_id"]
 
@@ -408,7 +408,7 @@ def test_bind_with_password_mfa_flow_and_state_saved(client, monkeypatch):
     out = ok.json()
     assert out["ok"] is True and out["method"] == "password"
     assert out["channel"]["auto_refresh"] is False  # 已停用密码自动重登（会挤掉手机端）
-    assert out["channel"]["config"]["login_account"] == "17398373128"
+    assert out["channel"]["config"]["login_account"] == "13800138000"
     assert sid not in routes_user._PWD_SESSIONS
 
     # 会话存档落盘
@@ -436,7 +436,7 @@ async def test_refresher_prefers_browser_session_state(tmp_path, monkeypatch):
         ch = Channel(
             name="ds2",
             type="deepseek-web",
-            config=json.dumps({"user_token": "old-t", "login_account": "17398373128", "login_password": encrypt_password("pw", key)}),
+            config=json.dumps({"user_token": "old-t", "login_account": "13800138000", "login_password": encrypt_password("pw", key)}),
             models='["web-deepseek"]',
             healthy=False,
         )
