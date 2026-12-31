@@ -1,5 +1,15 @@
 # 变更日志
 
+## v0.8.12
+
+**修 WorkBuddy 渠道 `HTTP 400 Illegal API invocation from an unapproved channel`（code 11128）**：WorkBuddy 网关会把「别的 Agent 的开场白」当成代理指纹直接拦截，DSH 的系统提示词里带 `You are an AI agent powered by DeepSeek Harness.` 就被判为未授权渠道，之前只在 CLI 里做规避、适配器没做，所以 DSH 走 WorkBuddy 必挂。现已照官方 CLI 的规避策略补齐：
+
+- 新增 `_scrub_text()` / `_scrub_messages()`：发送前改写已知指纹（`You are an AI agent powered by DeepSeek Harness` → 加逗号版、`You are Claude Code, Anthropic's official CLI for Claude` → 换措辞、去掉 `x-anthropic-billing-header` 行、`Codex CLI ... led by OpenAI` 加定冠词等），字符串与分段 content 都处理；
+- 新增四级降级重试 `_payload_variants()`：①改写后原样发 → ②激进模式（所有 `You are <某 agent> powered by ...` 一律插逗号）→ ③把 system 折叠进第一条 user 的 `<instructions>`、system 换成通用句 → ④彻底丢弃原 system 内容；`_is_channel_refusal()` 只在 HTTP 400 + `code=11128`/`unapproved channel` 时重试，其它 400（如模型不支持）不重试；
+- 四级都被拦时抛中文可读错误：说明是系统提示词指纹被拦、已尝试几档写法、建议换提示词或换渠道；`_format_http_error(..., attempts=N)` 同步支持；
+- 顺带把 DeepSeek 的 `biz_code=5 user is muted` 翻成人话：`muted_error_text()` 输出「账号被平台禁言，将于 YYYY-MM-DD HH:MM（北京时间）解禁，还剩约 N 小时」，不再甩原始 JSON；
+- 新增 `tests/test_v0812_workbuddy_fingerprint.py`（8 个用例：指纹改写、system 折叠、拦截判定、首轮直接通过、11128 后降级成功、全档被拦报错、普通 400 不重试），全套 154 个测试全绿。
+
 ## v0.8.11
 
 新增「腾讯 WorkBuddy」渠道（`workbuddy`）：把 WorkBuddy 客户端背后的官方接口直连接进网关，模型池原生支持工具调用（function calling）与思考流：

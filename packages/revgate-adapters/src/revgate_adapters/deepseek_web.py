@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import datetime as _dt
 import json
 import logging
 import os
@@ -337,6 +338,32 @@ def _consume_fragments(frags: list[Any], st: _StreamState) -> list[Delta]:
         if d is not None:
             out.append(d)
     return out
+
+
+def muted_error_text(body: dict) -> str | None:
+    """把 DeepSeek 的 ``biz_code=5 user is muted`` 翻成人话，并带上解禁时间。"""
+    if not isinstance(body, dict):
+        return None
+    data = body.get("data") if isinstance(body.get("data"), dict) else {}
+    biz_msg = str(data.get("biz_msg") or "")
+    if "muted" not in biz_msg.lower():
+        return None
+    raw_until = (data.get("biz_data") or {}).get("mute_until")
+    cst = _dt.timezone(_dt.timedelta(hours=8))
+    try:
+        until = _dt.datetime.fromtimestamp(float(raw_until), cst)
+    except (TypeError, ValueError):
+        return "deepseek-web: DeepSeek 账号被平台禁言（user is muted），暂时无法发消息，请换号或等解禁后重试"
+    now = _dt.datetime.now(cst)
+    left = until - now
+    if left.total_seconds() <= 0:
+        return "deepseek-web: DeepSeek 账号刚被禁言过，已到解禁时间，请重试一次"
+    hours = int(left.total_seconds() // 3600)
+    return (
+        f"deepseek-web: DeepSeek 账号被平台禁言（user is muted），"
+        f"将于 {until:%Y-%m-%d %H:%M}（北京时间）解禁，还剩约 {hours} 小时。"
+        "期间该渠道不可用，请改用其他渠道或换号"
+    )
 
 
 def extract_sse_error(data: dict[str, Any]) -> str | None:
@@ -749,6 +776,9 @@ class DeepSeekWebAdapter(Adapter):
                 except ValueError:
                     body = None
                 if isinstance(body, dict):
+                    muted = muted_error_text(body)
+                    if muted:
+                        raise AdapterError(muted)
                     err = extract_sse_error(body)
                     if err:
                         raise AdapterError(f"{err}（本次 prompt {len(prompt)} 字符）" if is_length_error(err) else err)

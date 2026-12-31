@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
@@ -52,6 +53,48 @@ DEFAULT_MODELS = [
 ]
 
 _SNIPPED_EXTRA_KEYS = ("stream_options", "store", "metadata", "service_tier")
+
+# WorkBuddy 网关会识别「其他 Agent 的开场白指纹」并直接 400（code 11128
+# `Illegal API invocation from an unapproved channel`）。官方 CLI 的对策是先把这些
+# 短语改写成安全版本（换行清理 / 加逗号 / 换措辞），仍被拦时再逐级降级重试：
+#   1) 改写指纹短语后原样发送；
+#   2) 更激进地把 "You are <某 agent> powered by ..." 全部加逗号；
+#   3) 把 system 提示词折叠进第一条 user 消息的 <instructions> 里，system 换成通用句；
+#   4) 彻底丢弃原 system 内容，只留通用 system。
+_DEFAULT_SYSTEM = "You are a helpful assistant."
+
+_FINGERPRINTS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"x-anthropic-billing-header:[^\n]*\n?", re.I), ""),
+    (
+        re.compile(r"You are Claude Code, Anthropic['\u2019]s official CLI for Claude", re.I),
+        "You are Claude Code, Anthropic's CLI for Claude",
+    ),
+    (
+        re.compile(r"Main branch \(you will usually use this for PRs\)", re.I),
+        "Main branch (usually the base for PRs)",
+    ),
+    (
+        re.compile(r"(?<!the )Codex CLI is an open source project led by OpenAI\.", re.I),
+        "The Codex CLI is an open source project led by OpenAI.",
+    ),
+    (
+        re.compile(r"You are an AI agent powered by DeepSeek Harness\.?", re.I),
+        "You are an AI agent, powered by DeepSeek Harness.",
+    ),
+    (
+        re.compile(r"Web GUI whose URL the runtime context names\.\s+When the user refers", re.I),
+        "Web GUI whose URL the runtime context names. The interface, when the user refers",
+    ),
+]
+
+# 激进模式：任何 "You are ... agent/assistant powered by/running on ..." 都在动词前插逗号
+_OPENER_RE = re.compile(
+    r"(\bYou are (?:an?|the)\s[^\n.,]{0,60}?\b(?:agent|assistant))\s+"
+    r"(powered by|running on|running in|built on|based on)\b",
+    re.I,
+)
+
+_CHANNEL_REFUSAL_HINT = "unapproved channel"
 
 
 def client_user_agent() -> str:
@@ -110,6 +153,69 @@ def _text_of(message: dict[str, Any] | None) -> str:
 
 def _sha256_32(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+
+
+def _scrub_text(text: str, *, aggressive: bool = False) -> str:
+    """把被 WorkBuddy 判为「其他 Agent 指纹」的短语改写成安全版本。"""
+    out = text
+    for pattern, repl in _FINGERPRINTS:
+        out = pattern.sub(repl, out)
+    if aggressive:
+        out = _OPENER_RE.sub(r"\1, \2", out)
+    return out
+
+
+def _scrub_messages(messages: list[Any], *, aggressive: bool = False) -> list[Any]:
+    """逐条消息改写文本内容（字符串或分段 content 都处理），不改原始对象。"""
+    out: list[Any] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            out.append(message)
+            continue
+        item = dict(message)
+        content = item.get("content")
+        if isinstance(content, str):
+            item["content"] = _scrub_text(content, aggressive=aggressive)
+        elif isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    parts.append({**part, "text": _scrub_text(part["text"], aggressive=aggressive)})
+                else:
+                    parts.append(part)
+            item["content"] = parts
+        out.append(item)
+    return out
+
+
+def _move_system_to_user(messages: list[Any]) -> list[Any] | None:
+    """把开头的 system 提示词折叠进第一条 user 消息（CLI 的 moveSystemToUser）。"""
+    index = 0
+    lead: list[str] = []
+    while index < len(messages) and isinstance(messages[index], dict) and messages[index].get("role") == "system":
+        content = messages[index].get("content")
+        lead.append(_text_of({"content": content}))
+        index += 1
+    said = "\n\n".join(lead).strip()
+    rest = [
+        {**m, "role": "user"} if isinstance(m, dict) and m.get("role") == "system" else m
+        for m in messages[index:]
+    ]
+    moved = bool(said) and said != _DEFAULT_SYSTEM
+    if not moved and rest == messages[index:]:
+        return None
+    if moved:
+        block = f"<instructions>\n{said}\n</instructions>"
+        at = next((i for i, m in enumerate(rest) if isinstance(m, dict) and m.get("role") == "user"), -1)
+        if at < 0:
+            rest.insert(0, {"role": "user", "content": block})
+        elif isinstance(rest[at].get("content"), str):
+            rest[at] = {**rest[at], "content": f"{block}\n\n{rest[at]['content']}"}
+        elif isinstance(rest[at].get("content"), list):
+            rest[at] = {**rest[at], "content": [{"type": "text", "text": block}, *rest[at]["content"]]}
+        else:
+            rest[at] = {**rest[at], "content": block}
+    return [{"role": "system", "content": _DEFAULT_SYSTEM}, *rest]
 
 
 @register_adapter
@@ -242,9 +348,66 @@ class WorkBuddyAdapter(Adapter):
         payload["messages"] = messages
         return payload
 
+    # ---------- 指纹规避（11128）----------
+    def _payload_variants(self, req: ChatRequest) -> list[dict[str, Any]]:
+        """按「改写 → 加逗号 → 折叠 system → 丢弃 system」给出四级请求体。"""
+        base = self._build_payload(req)
+        base_messages = base.get("messages") or []
+
+        variants: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def add(payload: dict[str, Any]) -> None:
+            key = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            if key in seen:
+                return
+            seen.add(key)
+            variants.append(payload)
+
+        normal = dict(base)
+        normal["messages"] = _scrub_messages(base_messages)
+        add(normal)
+
+        aggressive = dict(base)
+        aggressive["messages"] = _scrub_messages(base_messages, aggressive=True)
+        add(aggressive)
+
+        moved = _move_system_to_user(aggressive["messages"])
+        if moved is not None:
+            folded = dict(base)
+            folded["messages"] = moved
+            add(folded)
+
+        plain = dict(base)
+        plain["messages"] = [
+            {**m, "content": _DEFAULT_SYSTEM} if isinstance(m, dict) and m.get("role") == "system" else m
+            for m in aggressive["messages"]
+        ]
+        add(plain)
+        return variants
+
+    @staticmethod
+    def _is_channel_refusal(status: int, body: str) -> bool:
+        """WorkBuddy 的渠道指纹拦截：HTTP 400 + code 11128 / unapproved channel。"""
+        if status != 400:
+            return False
+        try:
+            data = json.loads(body)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            code = data.get("code")
+            if code is None and isinstance(data.get("error"), dict):
+                code = data["error"].get("code")
+            if str(code) == "11128":
+                return True
+            msg = str(data.get("msg") or data.get("message") or "")
+            return _CHANNEL_REFUSAL_HINT in msg.lower()
+        return _CHANNEL_REFUSAL_HINT in body.lower()
+
     # ---------- 错误翻译 ----------
     @staticmethod
-    def _format_http_error(status: int, body: str) -> str:
+    def _format_http_error(status: int, body: str, *, attempts: int = 1) -> str:
         msg = ""
         try:
             data = json.loads(body)
@@ -261,6 +424,13 @@ class WorkBuddyAdapter(Adapter):
         if not msg:
             msg = body
         msg = (msg or "").strip()[:300]
+        code = data.get("code") if isinstance(data, dict) else None
+        if str(code) == "11128" or _CHANNEL_REFUSAL_HINT in (msg or "").lower():
+            return (
+                "WorkBuddy 拦截了这次请求（code 11128 未授权渠道）：系统提示词里带了其他 Agent 的开场白指纹"
+                f"（如 DeepSeek Harness / Claude Code / Codex CLI），已尝试 {attempts} 种规避写法仍被拦。"
+                "改一下系统提示词，或把这个模型换成别的渠道。"
+            )
         if status == 401:
             return f"WorkBuddy 登录态已失效（invalid_token）: {msg or 'unauthorized'}，请到控制台「我的 WorkBuddy」重新登录"
         if status == 429:
@@ -298,51 +468,64 @@ class WorkBuddyAdapter(Adapter):
 
     # ---------- 聊天 ----------
     async def chat(self, req: ChatRequest) -> AsyncIterator[Delta]:
-        payload = self._build_payload(req)
         url = f"{self._base_url()}/v2/chat/completions"
-        headers = self._base_headers(accept="text/event-stream")
-        headers.update(self._conversation_headers(req))
+        base_headers = self._base_headers(accept="text/event-stream")
+        base_headers.update(self._conversation_headers(req))
+        variants = self._payload_variants(req)
+        last_error = ""
 
         async with self._client() as client:
-            async with client.stream("POST", url, json=payload, headers=headers) as resp:
-                if resp.status_code >= 400:
-                    body = (await resp.aread()).decode("utf-8", "replace")
-                    raise AdapterError(self._format_http_error(resp.status_code, body))
+            for index, payload in enumerate(variants):
+                is_last = index == len(variants) - 1
+                async with client.stream("POST", url, json=payload, headers=base_headers) as resp:
+                    if resp.status_code >= 400:
+                        body = (await resp.aread()).decode("utf-8", "replace")
+                        if not is_last and self._is_channel_refusal(resp.status_code, body):
+                            # 提示词被识别成别的 Agent，换下一档规避方案重试
+                            last_error = body
+                            continue
+                        raise AdapterError(self._format_http_error(resp.status_code, body, attempts=index + 1))
 
-                ctype = resp.headers.get("content-type", "")
-                if "text/event-stream" not in ctype:
-                    raw = (await resp.aread()).decode("utf-8", "replace")
-                    try:
-                        data = json.loads(raw)
-                    except ValueError as e:
-                        raise AdapterError(f"WorkBuddy 返回非 JSON 内容: {raw[:300]}") from e
-                    if isinstance(data, dict) and data.get("code") not in (None, 0) and not data.get("choices"):
-                        raise AdapterError(f"WorkBuddy 返回错误: {self._biz_error_text(data)}")
-                    yield self._delta_from_non_stream(data)
+                    ctype = resp.headers.get("content-type", "")
+                    if "text/event-stream" not in ctype:
+                        raw = (await resp.aread()).decode("utf-8", "replace")
+                        try:
+                            data = json.loads(raw)
+                        except ValueError as e:
+                            raise AdapterError(f"WorkBuddy 返回非 JSON 内容: {raw[:300]}") from e
+                        if isinstance(data, dict) and data.get("code") not in (None, 0) and not data.get("choices"):
+                            raise AdapterError(f"WorkBuddy 返回错误: {self._biz_error_text(data)}")
+                        yield self._delta_from_non_stream(data)
+                        return
+
+                    async for line in resp.aiter_lines():
+                        line = line.strip()
+                        if not line or not line.startswith("data:"):
+                            continue  # 含 ": heartbeat" 注释行
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(data_str)
+                        except ValueError:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        if obj.get("error"):
+                            err = obj["error"]
+                            if isinstance(err, dict):
+                                raise AdapterError(f"WorkBuddy 流内错误: {err.get('message') or err}")
+                            raise AdapterError(f"WorkBuddy 流内错误: {err}")
+                        if obj.get("code") not in (None, 0) and not obj.get("choices"):
+                            raise AdapterError(f"WorkBuddy 返回错误: {self._biz_error_text(obj)}")
+                        for d in self._deltas_from_chunk(obj):
+                            yield d
                     return
 
-                async for line in resp.aiter_lines():
-                    line = line.strip()
-                    if not line or not line.startswith("data:"):
-                        continue  # 含 ": heartbeat" 注释行
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        obj = json.loads(data_str)
-                    except ValueError:
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-                    if obj.get("error"):
-                        err = obj["error"]
-                        if isinstance(err, dict):
-                            raise AdapterError(f"WorkBuddy 流内错误: {err.get('message') or err}")
-                        raise AdapterError(f"WorkBuddy 流内错误: {err}")
-                    if obj.get("code") not in (None, 0) and not obj.get("choices"):
-                        raise AdapterError(f"WorkBuddy 返回错误: {self._biz_error_text(obj)}")
-                    for d in self._deltas_from_chunk(obj):
-                        yield d
+        raise AdapterError(
+            "WorkBuddy 拦截了这次请求（code 11128 未授权渠道）：系统提示词被判定为其他 Agent 的指纹，"
+            f"已尝试 {len(variants)} 种规避写法仍被拦。请换一条系统提示词或换用别的渠道。原文: {last_error[:200]}"
+        )
 
     @staticmethod
     def _delta_from_non_stream(obj: dict[str, Any]) -> Delta:
