@@ -37,6 +37,12 @@ from revgate_core import (
 from revgate_core.models import utcnow
 
 from . import deepseek_browser as dsb
+from .workbuddy_auth import (
+    workbuddy_fetch_models,
+    workbuddy_poll_login,
+    workbuddy_start_login,
+    workbuddy_validate_api_key,
+)
 from .deepseek_auth import (
     DeepSeekLoginError,
     deepseek_password_login,
@@ -552,12 +558,13 @@ def _public_channel(c: Channel) -> dict:
         cfg = json.loads(c.config or "{}")
     except ValueError:
         cfg = {}
-    if cfg.get("user_token"):
-        t = str(cfg["user_token"])
-        cfg["user_token"] = t[:10] + "..." + t[-4:] if len(t) > 16 else "***"
+    for _k in ("user_token", "access_token", "refresh_token", "api_key"):
+        if cfg.get(_k):
+            t = str(cfg[_k])
+            cfg[_k] = t[:10] + "..." + t[-4:] if len(t) > 16 else "***"
     cfg.pop("login_password", None)
-    # 已停用密码自动重登（密码登录会把同账号手机端挤下线）；token 失效需在控制台重新扫码
-    auto_refresh = False
+    # DeepSeek 已停用密码自动重登（会把同账号手机端挤下线）；WorkBuddy 的 OAuth refresh_token 可自动续期
+    auto_refresh = bool(cfg.get("refresh_token")) if c.type == "workbuddy" else False
     return {
         "id": c.id,
         "name": c.name,
@@ -1024,6 +1031,202 @@ async def deepseek_qr_cancel(request: Request, session_id: str, user: User = Dep
     if sess is not None and sess.get("user_id") == user.id:
         await _qr_close(sess)
     return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# 我的 WorkBuddy（腾讯 WorkBuddy 渠道：浏览器授权登录 / API Key）
+# ---------------------------------------------------------------------------
+
+WORKBUDDY_DEFAULT_MODELS = [
+    "auto",
+    "deepseek-v4.1-flash",
+    "deepseek-v4-pro",
+    "glm-5.4",
+    "glm-5.3",
+    "kimi-k3.1-pro",
+    "kimi-k2.5",
+    "minimax-m4",
+    "qwen4-max",
+    "hy4std",
+    "hunyuan-2.0-thinking",
+    "fast-model",
+    "balanced-model",
+    "deep-model",
+]
+WORKBUDDY_DEFAULT_MAPPING = {"workbuddy": "auto"}
+WORKBUDDY_TTL = 600
+_WB_SESSIONS: dict[str, dict[str, Any]] = {}
+
+
+def _wb_cleanup_user(user_id: int) -> None:
+    for sid, sess in list(_WB_SESSIONS.items()):
+        if sess.get("user_id") == user_id:
+            _WB_SESSIONS.pop(sid, None)
+
+
+async def _upsert_workbuddy_channel(
+    request: Request,
+    user: User,
+    *,
+    auth_source: str,
+    access_token: str = "",
+    refresh_token: str = "",
+    expires_at: int | None = None,
+    refresh_expires_at: int | None = None,
+    api_key: str = "",
+    user_id: str = "",
+    enterprise_id: str = "",
+    models: list[str] | None = None,
+) -> Channel:
+    """把已验证的 WorkBuddy 凭据写入（新建或更新）归属该用户的 workbuddy 渠道。"""
+    model_list = models or WORKBUDDY_DEFAULT_MODELS
+    channel_config: dict[str, Any] = {
+        "base_url": "https://www.workbuddy.cn",
+        "auth_source": auth_source,
+        "domain": "www.workbuddy.cn",
+        "models": model_list,
+        "timeout": 600,
+    }
+    if auth_source == "api-key":
+        channel_config["api_key"] = api_key
+    else:
+        channel_config["access_token"] = access_token
+        if refresh_token:
+            channel_config["refresh_token"] = refresh_token
+        channel_config["expires_at"] = expires_at
+        channel_config["refresh_expires_at"] = refresh_expires_at
+        if user_id:
+            channel_config["user_id"] = user_id
+        if enterprise_id:
+            channel_config["enterprise_id"] = enterprise_id
+    db = request.app.state.db
+    async with db.session() as s:
+        ch = (
+            await s.execute(
+                select(Channel)
+                .where(Channel.owner_user_id == user.id, Channel.type == "workbuddy")
+                .order_by(Channel.id)
+            )
+        ).scalars().first()
+        if ch is None:
+            name = f"workbuddy-{user.username}"[:64]
+            exists = (await s.execute(select(Channel).where(Channel.name == name))).scalar_one_or_none()
+            if exists is not None:
+                name = f"{name}-{secrets.token_hex(2)}"[:64]
+            ch = Channel(
+                name=name,
+                type="workbuddy",
+                owner_user_id=user.id,
+                config=json.dumps(channel_config, ensure_ascii=False),
+                models=json.dumps(model_list, ensure_ascii=False),
+                model_mapping=json.dumps(WORKBUDDY_DEFAULT_MAPPING, ensure_ascii=False),
+                priority=10,
+                weight=1,
+                enabled=True,
+                healthy=True,
+            )
+            s.add(ch)
+        else:
+            ch.config = json.dumps(channel_config, ensure_ascii=False)
+            ch.models = json.dumps(model_list, ensure_ascii=False)
+            if not (ch.model_mapping and json.loads(ch.model_mapping or "{}")):
+                ch.model_mapping = json.dumps(WORKBUDDY_DEFAULT_MAPPING, ensure_ascii=False)
+            ch.enabled = True
+            ch.healthy = True
+            ch.fail_count = 0
+            ch.last_error = None
+        await s.commit()
+        await s.refresh(ch)
+        return ch
+
+
+@router.post("/me/workbuddy/login/start")
+async def workbuddy_login_start(request: Request, user: User = Depends(get_current_user)) -> dict:
+    """申请 WorkBuddy 授权登录链接（用户在浏览器打开并登录后，前端轮询 /me/workbuddy/login/{sid}）。"""
+    _wb_cleanup_user(user.id)
+    try:
+        r = await workbuddy_start_login()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(e)) from e
+    sid = secrets.token_urlsafe(18)
+    _WB_SESSIONS[sid] = {
+        "user_id": user.id,
+        "state": r["state"],
+        "auth_url": r["auth_url"],
+        "created": time.monotonic(),
+    }
+    return {"session_id": sid, "auth_url": r["auth_url"], "expires_in": WORKBUDDY_TTL}
+
+
+@router.get("/me/workbuddy/login/{session_id}")
+async def workbuddy_login_poll(request: Request, session_id: str, user: User = Depends(get_current_user)) -> dict:
+    sess = _WB_SESSIONS.get(session_id)
+    if sess is None or sess.get("user_id") != user.id:
+        raise HTTPException(status_code=404, detail="登录会话不存在或已结束，请重新获取登录链接")
+    if time.monotonic() - float(sess.get("created") or 0) > WORKBUDDY_TTL:
+        _WB_SESSIONS.pop(session_id, None)
+        return {"status": "expired"}
+    r = await workbuddy_poll_login(sess["state"])
+    if r.get("status") == "pending":
+        return {"status": "pending"}
+    _WB_SESSIONS.pop(session_id, None)
+    if r.get("status") != "done":
+        return {"status": "error", "message": str(r.get("message") or "WorkBuddy 登录失败")}
+    tokens = r.get("tokens") or {}
+    account = r.get("account") or {}
+    probe_cfg = {
+        "auth_source": "oauth",
+        "access_token": tokens.get("access_token"),
+        "domain": tokens.get("domain") or "www.workbuddy.cn",
+        "user_id": account.get("uid") or "",
+        "enterprise_id": account.get("enterprise_id") or "",
+    }
+    models = await workbuddy_fetch_models(probe_cfg)
+    ch = await _upsert_workbuddy_channel(
+        request,
+        user,
+        auth_source="oauth",
+        access_token=str(tokens.get("access_token") or ""),
+        refresh_token=str(tokens.get("refresh_token") or ""),
+        expires_at=tokens.get("expires_at"),
+        refresh_expires_at=tokens.get("refresh_expires_at"),
+        user_id=str(account.get("uid") or ""),
+        enterprise_id=str(account.get("enterprise_id") or ""),
+        models=models or None,
+    )
+    return {
+        "status": "done",
+        "channel": _public_channel(ch),
+        "account": {"nickname": str(account.get("nickname") or ""), "uid": str(account.get("uid") or "")},
+        "auto_refresh": bool(tokens.get("refresh_token")),
+    }
+
+
+@router.delete("/me/workbuddy/login/{session_id}")
+async def workbuddy_login_cancel(session_id: str, user: User = Depends(get_current_user)) -> dict:
+    sess = _WB_SESSIONS.pop(session_id, None)
+    if sess is not None and sess.get("user_id") != user.id:
+        _WB_SESSIONS.pop(session_id, None)
+    return {"ok": True}
+
+
+@router.post("/me/workbuddy/api-key")
+async def workbuddy_bind_api_key(request: Request, body: dict, user: User = Depends(get_current_user)) -> dict:
+    """用 WorkBuddy API Key 绑定渠道（个人账号长期 API Key 需要付费订阅）。"""
+    api_key = str(body.get("api_key") or "").strip()
+    if not api_key:
+        raise HTTPException(status_code=400, detail="请填写 WorkBuddy API Key")
+    ok, msg, models = await workbuddy_validate_api_key(api_key)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    ch = await _upsert_workbuddy_channel(
+        request,
+        user,
+        auth_source="api-key",
+        api_key=api_key,
+        models=models or None,
+    )
+    return {"ok": True, "method": "api-key", "channel": _public_channel(ch)}
 
 
 @router.post("/me/channels/{channel_id}/test")

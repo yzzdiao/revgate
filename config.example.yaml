@@ -61,6 +61,11 @@ adapters:
     base_url: https://chat.deepseek.com
     max_cached_sessions: 8
     timeout: 300
+  # 腾讯 WorkBuddy 渠道（自带完整配置模板，控制台「我的 WorkBuddy」登录后自动写入凭据）
+  workbuddy:
+    base_url: https://www.workbuddy.cn
+    domain: www.workbuddy.cn
+    timeout: 600
   mock-echo:
     models: ["mock-gpt"]
     prefix: "echo: "

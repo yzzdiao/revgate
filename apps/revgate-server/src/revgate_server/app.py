@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
 from revgate_core import (
     AppConfig,
+    Channel,
     Database,
     GatewayService,
     TTLCache,
@@ -22,6 +23,7 @@ from revgate_core import (
 
 from .routes_admin import router as admin_router
 from .deepseek_auth import DeepSeekTokenRefresher, load_secret_key
+from .workbuddy_auth import WorkBuddyTokenRefresher
 from .routes_anthropic import router as anthropic_router
 from .routes_openai import router as openai_router
 from .routes_user import router as user_router
@@ -46,10 +48,19 @@ def create_app(
     db = Database(cfg.database.url)
     service = GatewayService(db, cfg)
     watchdog = Watchdog(db, cfg, service)
-    # DeepSeek userToken 过期（几小时到几天就会掉）时用保存的账密自动续期：请求失败重试 + 看门狗巡检两条路都会触发
+    # DeepSeek userToken / WorkBuddy accessToken 失效时自动续期：请求失败重试 + 看门狗巡检两条路都会触发
     deepseek_refresher = DeepSeekTokenRefresher(db, load_secret_key(cfg), config=cfg)
-    service.token_refresher = deepseek_refresher.refresh
-    watchdog.token_refresher = deepseek_refresher.refresh
+    workbuddy_refresher = WorkBuddyTokenRefresher(db, config=cfg)
+
+    async def _refresh_channel_token(channel_id: int) -> tuple[bool, str]:
+        async with db.session() as s:
+            ch = await s.get(Channel, channel_id)
+        if ch is not None and ch.type == "workbuddy":
+            return await workbuddy_refresher.refresh(channel_id)
+        return await deepseek_refresher.refresh(channel_id)
+
+    service.token_refresher = _refresh_channel_token
+    watchdog.token_refresher = _refresh_channel_token
     cache = TTLCache(ttl=cfg.cache.ttl, max_items=cfg.cache.max_items) if cfg.cache.enabled else None
 
     @asynccontextmanager
@@ -69,12 +80,13 @@ def create_app(
                     pass
             await db.dispose()
 
-    app = FastAPI(title="RevGate", version="0.8.10", lifespan=lifespan)
+    app = FastAPI(title="RevGate", version="0.8.11", lifespan=lifespan)
     app.state.config = cfg
     app.state.db = db
     app.state.service = service
     app.state.watchdog = watchdog
     app.state.deepseek_refresher = deepseek_refresher
+    app.state.workbuddy_refresher = workbuddy_refresher
     app.state.cache = cache
 
     # 浏览器端直接调 API 的客户端（NextChat / Lobe 等）需要 CORS；来源列表来自 server.cors_origins

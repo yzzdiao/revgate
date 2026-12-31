@@ -242,6 +242,7 @@
     <div class="brand"><div class="brand-mark">R</div><div class="brand-name">RevGate</div></div>
     <button class="nav-item active" data-page="overview"><span class="ico">◫</span>概览</button>
     <button class="nav-item" data-page="deepseek"><span class="ico">◇</span>我的 DeepSeek</button>
+    <button class="nav-item" data-page="workbuddy"><span class="ico">◆</span>我的 WorkBuddy</button>
     <button class="nav-item" data-page="keys"><span class="ico">⌘</span>令牌</button>
     <button class="nav-item" data-page="logs"><span class="ico">≡</span>请求日志</button>
     <button class="nav-item" data-page="security"><span class="ico">⚿</span>账号安全</button>
@@ -317,6 +318,32 @@
             <button class="btn" type="submit" id="dsTokBtn">用令牌绑定</button>
           </form>
         </div>      </div>
+    </section>
+
+    <!-- 我的 WorkBuddy -->
+    <section id="page-workbuddy" class="hidden">
+      <div class="section-head">
+        <div><h2>我的 WorkBuddy</h2><p>绑定腾讯 WorkBuddy（workbuddy.cn）账号，仅你的令牌能路由到它，其他用户互相隔离</p></div>
+      </div>
+      <div id="wbBound"></div>
+      <div id="wbBindArea">
+        <div class="notice" style="margin-bottom:16px">推荐「<b>浏览器授权登录</b>」：点按钮拿到 WorkBuddy 官方登录链接，在浏览器登录一次即可；网关会保存授权令牌并在过期时<b>自动续期</b>。绑定后可用 WorkBuddy 模型池（DeepSeek-V4 / GLM / Kimi / MiniMax / 混元等），并且<b>原生支持工具调用（function calling）</b>。个人账号的 API Key 需要付费订阅才能创建，免费账号请用浏览器授权登录。</div>
+        <div class="bind-grid">
+          <div class="method" id="wbAuthMethod">
+            <h3>方式一 · 浏览器授权登录 <span class="chip chip-ok" style="height:20px">推荐 · 自动续期</span></h3>
+            <p>点下面按钮生成 WorkBuddy 官方登录链接，在新标签页用你的 WorkBuddy 账号登录并确认；网关会自动创建 / 更新归属你的 workbuddy 渠道。</p>
+            <div id="wbAuthBox"><div class="empty"><div class="empty-desc">点击下方按钮获取登录链接</div></div></div>
+            <div class="hint" id="wbAuthHint" style="margin-top:8px;min-height:18px"></div>
+            <button class="btn btn-primary" type="button" id="wbStartBtn" onclick="startWbLogin()">获取 WorkBuddy 登录链接</button>
+          </div>
+          <form class="method" id="wbKeyForm">
+            <h3>方式二 · API Key <span class="chip chip-warn" style="height:20px">需付费订阅</span></h3>
+            <p>在 workbuddy.cn 个人资料页创建 API Key（<span class="mono">ck_</span> 开头）后粘贴到这里。个人账号的长期 API Key 需要付费订阅，免费账号请用左侧浏览器授权登录。</p>
+            <div class="field"><label for="wbApiKey">API Key</label><input id="wbApiKey" type="password" autocomplete="off" placeholder="ck_..." /></div>
+            <button class="btn" type="submit" id="wbKeyBtn">用 API Key 绑定</button>
+          </form>
+        </div>
+      </div>
     </section>
 
     <!-- 令牌 -->
@@ -606,11 +633,12 @@ document.querySelector(".side").addEventListener("click", (e) => {
 });
 function switchPage(page) {
   if (page !== "deepseek" && typeof cancelQr === "function") cancelQr();
+  if (page !== "workbuddy" && typeof cancelWbLogin === "function") cancelWbLogin();
   document.querySelectorAll(".side .nav-item").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
-  ["overview", "deepseek", "keys", "logs", "security", "channels", "users"].forEach((p) => {
+  ["overview", "deepseek", "workbuddy", "keys", "logs", "security", "channels", "users"].forEach((p) => {
     $("page-" + p).classList.toggle("hidden", p !== page);
   });
-  const loaders = { overview: loadOverview, deepseek: loadDeepSeek, keys: loadKeys, logs: loadLogs, security: loadSecurity, channels: enterChannels, users: loadUsers };
+  const loaders = { overview: loadOverview, deepseek: loadDeepSeek, workbuddy: loadWorkBuddy, keys: loadKeys, logs: loadLogs, security: loadSecurity, channels: enterChannels, users: loadUsers };
   (loaders[page] || (() => {}))();
 }
 
@@ -857,14 +885,141 @@ $("dsTokenForm").addEventListener("submit", (e) => {
   if (!user_token) return toast("请粘贴 userToken");
   bindDeepSeek({ user_token }, $("dsTokBtn"));
 });
-async function testMyChannel(id) {
-  const btn = $("dsTestBtn"); if (btn) { btn.disabled = true; btn.textContent = "测试中…"; }
+async function testMyChannel(id, btnId, reloadFn) {
+  const btn = $(btnId || "dsTestBtn"); if (btn) { btn.disabled = true; btn.textContent = "测试中…"; }
+  const reload = reloadFn || loadDeepSeek;
   try {
     const r = await api(`/me/channels/${id}/test`, { method: "POST" });
     toast(r.ok ? "测试通过：" + r.message : "测试失败：" + r.message, 5000);
-    await loadDeepSeek();
+    await reload();
   } catch (e) { toast("测试出错: " + e.message, 4000); if (btn) { btn.disabled = false; btn.textContent = "测试连接"; } }
 }
+
+/* ================= 我的 WorkBuddy ================= */
+let WBLOGIN = { timer: null, sid: null, busy: false };
+function stopWbPolling() {
+  if (WBLOGIN.timer) { clearInterval(WBLOGIN.timer); WBLOGIN.timer = null; }
+  WBLOGIN.sid = null; WBLOGIN.busy = false;
+}
+async function cancelWbLogin() {
+  const sid = WBLOGIN.sid;
+  stopWbPolling();
+  if (sid) { try { await api(`/me/workbuddy/login/${sid}`, { method: "DELETE" }); } catch {} }
+}
+function showWbRebind() {
+  stopWbPolling();
+  $("wbBound").innerHTML = "";
+  $("wbBindArea").classList.remove("hidden");
+  const el = $("wbBindArea");
+  if (el && el.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+async function loadWorkBuddy() {
+  try {
+    const d = await api("/me/channels");
+    const ch = (d.items || []).find((c) => c.type === "workbuddy");
+    if (!ch) {
+      $("wbBound").innerHTML = "";
+      $("wbBindArea").classList.remove("hidden");
+      return;
+    }
+    stopWbPolling();
+    $("wbBindArea").classList.add("hidden");
+    const cfg = ch.config || {};
+    const isOauth = (cfg.auth_source || (cfg.refresh_token ? "oauth" : "api-key")) === "oauth";
+    const statusChip = !ch.enabled ? `<span class="chip chip-off">已停用</span>`
+      : ch.healthy ? `<span class="chip chip-ok">正常</span>`
+      : `<span class="chip chip-bad">异常 ${ch.fail_count ? "×" + ch.fail_count : ""}</span>`;
+    const mapChips = Object.entries(ch.model_mapping || {}).map(([k, v]) => `<span class="tag-model">${esc(k)} → ${esc(v)}</span>`).join("") || '<span class="muted">无</span>';
+    const modelChips = (ch.models || []).map((m) => `<span class="tag-model">${esc(m)}</span>`).join("") || '<span class="muted">适配器默认</span>';
+    const authDead = !ch.healthy && /失效|重新登录|invalid_token|relogin/i.test(ch.last_error || "");
+    const warnBar = authDead
+      ? `<div class="notice warn" style="margin-bottom:14px;align-items:center;justify-content:space-between;gap:12px"><span>WorkBuddy 登录已失效。点右边 <b>「重新登录 WorkBuddy」</b>，用浏览器授权登录一次即可恢复，之后会自动续期。</span><button class="btn btn-sm btn-primary" onclick="showWbRebind()">重新登录 WorkBuddy</button></div>`
+      : "";
+    const tokenLine = isOauth ? (cfg.access_token || "—") : (cfg.api_key || "—");
+    const refreshLine = isOauth
+      ? (ch.auto_refresh ? `<span class="chip chip-ok">已开启</span> <span class="muted">令牌失效时用 refresh_token 自动续期</span>` : `<span class="chip chip-warn">未开启</span> <span class="muted">缺少 refresh_token，失效后请重新登录</span>`)
+      : `<span class="chip chip-off">不适用</span> <span class="muted">API Key 为静态凭据</span>`;
+    $("wbBound").innerHTML = `
+      <div class="card">
+        <div class="status-panel">
+          <div>
+            <h3>${esc(ch.name)} ${statusChip}</h3>
+            <div class="muted">归属你的 WorkBuddy 账号 · 只有你的令牌能路由到它 · 原生支持工具调用</div>
+          </div>
+          <div class="actions">
+            <button class="btn btn-sm" id="wbTestBtn" onclick="testMyChannel(${ch.id}, 'wbTestBtn', loadWorkBuddy)">测试连接</button>
+            <button class="btn btn-sm btn-primary" onclick="showWbRebind()">重新登录 WorkBuddy</button>
+          </div>
+        </div>
+        ${warnBar}
+        <dl class="kv">
+          <dt>对外模型</dt><dd>${mapChips}</dd>
+          <dt>账号模型</dt><dd>${modelChips}</dd>
+          <dt>${isOauth ? "登录令牌" : "API Key"}</dt><dd class="mono">${esc(tokenLine)}</dd>
+          <dt>自动续期</dt><dd>${refreshLine}</dd>
+          ${cfg.user_id ? `<dt>账号 UID</dt><dd class="mono">${esc(cfg.user_id)}</dd>` : ""}
+          ${ch.last_error ? `<dt>最近错误</dt><dd class="err-text">${esc(ch.last_error)}</dd>` : ""}
+        </dl>
+      </div>`;
+  } catch (e) { $("wbBound").innerHTML = `<div class="card"><div class="empty"><div class="empty-title">加载失败</div><div class="empty-desc">${esc(e.message)}</div><button class="btn" onclick="loadWorkBuddy()">重试</button></div></div>`; }
+}
+async function startWbLogin() {
+  await cancelWbLogin();
+  const box = $("wbAuthBox"), btn = $("wbStartBtn"), hint = $("wbAuthHint");
+  box.innerHTML = '<div class="muted">正在生成登录链接…</div>';
+  hint.textContent = "";
+  btn.disabled = true; btn.textContent = "生成中…";
+  try {
+    const r = await api("/me/workbuddy/login/start", { method: "POST" });
+    WBLOGIN.sid = r.session_id;
+    const url = r.auth_url || "";
+    WBLOGIN.url = url;
+    box.innerHTML = `<a class="btn btn-primary" href="${esc(url)}" target="_blank" rel="noopener" style="display:inline-block">打开 WorkBuddy 登录页 ↗</a>
+      <div class="mono" style="margin-top:10px;font-size:12px;word-break:break-all;line-height:1.5">${esc(url)}</div>
+      <button class="btn btn-sm" type="button" style="margin-top:8px" onclick="copyText(WBLOGIN.url || '', '登录链接已复制')">复制链接</button>`;
+    hint.textContent = "请在新标签页打开上面的链接，用你的 WorkBuddy 账号登录并确认；完成后本页会自动检测（10 分钟内有效）。";
+    btn.disabled = false; btn.textContent = "重新获取登录链接";
+    WBLOGIN.timer = setInterval(pollWbLogin, 2000);
+  } catch (e) {
+    box.innerHTML = `<div class="empty"><div class="empty-title">生成登录链接失败</div><div class="empty-desc">${esc(e.message)}</div></div>`;
+    btn.disabled = false; btn.textContent = "重试获取登录链接";
+  }
+}
+async function pollWbLogin() {
+  if (!WBLOGIN.sid || WBLOGIN.busy) return;
+  WBLOGIN.busy = true;
+  try {
+    const r = await api(`/me/workbuddy/login/${WBLOGIN.sid}`);
+    if (r.status === "pending") return;
+    stopWbPolling();
+    if (r.status === "done") {
+      const who = (r.account && r.account.nickname) ? `（${r.account.nickname}）` : "";
+      toast("WorkBuddy 登录成功，已绑定你的渠道" + who, 3500);
+      await loadWorkBuddy();
+    } else if (r.status === "expired") {
+      $("wbAuthHint").textContent = "登录链接已过期，请重新获取";
+      $("wbStartBtn").disabled = false; $("wbStartBtn").textContent = "重新获取登录链接";
+    } else {
+      $("wbAuthHint").textContent = "登录失败：" + (r.message || "请重试");
+      $("wbStartBtn").disabled = false; $("wbStartBtn").textContent = "重新获取登录链接";
+    }
+  } catch (e) {
+    stopWbPolling();
+    $("wbAuthHint").textContent = "状态查询失败：" + e.message;
+    $("wbStartBtn").disabled = false; $("wbStartBtn").textContent = "重新获取登录链接";
+  } finally { WBLOGIN.busy = false; }
+}
+$("wbKeyForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const api_key = $("wbApiKey").value.trim();
+  if (!api_key) return toast("请填写 WorkBuddy API Key");
+  const btn = $("wbKeyBtn"); btn.disabled = true; const old = btn.textContent; btn.textContent = "校验中…";
+  try {
+    const r = await api("/me/workbuddy/api-key", { method: "POST", body: JSON.stringify({ api_key }) });
+    if (r.ok) { toast("已用 API Key 绑定 WorkBuddy", 3200); $("wbKeyForm").reset(); await loadWorkBuddy(); }
+  } catch (err) { toast("绑定失败: " + err.message, 5000); }
+  finally { btn.disabled = false; btn.textContent = old; }
+});
 
 /* ================= 令牌 ================= */
 function toggleKeyForm(show) {

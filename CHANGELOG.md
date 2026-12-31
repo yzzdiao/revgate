@@ -1,5 +1,16 @@
 # 变更日志
 
+## v0.8.11
+
+新增「腾讯 WorkBuddy」渠道（`workbuddy`）：把 WorkBuddy 客户端背后的官方接口直连接进网关，模型池原生支持工具调用（function calling）与思考流：
+
+- 新增适配器 `revgate_adapters.workbuddy.WorkBuddyAdapter`（`type=workbuddy`）：直连 `POST /v2/chat/completions`（OpenAI 兼容 SSE），照官方 CLI 补齐 `X-Domain/X-IDE-*/X-Agent-*` 与会话追踪头（`X-Conversation-ID/Request-ID/Message-ID/X-Request-ID`，按前/末条 user 消息做稳定哈希）；自动把 `developer` 改 `system`、首条不是 system 就补一句、`max_completion_tokens` 改 `max_tokens`、去掉 `stream_options/store/metadata` 等上游不认的字段；过滤 `: heartbeat` 与空 delta，解析 `content` / `reasoning_content` / `tool_calls` / `usage`；401 统一抛 `invalid_token` 错误触发续期；
+- 鉴权支持两种：OAuth 插件登录令牌（`access_token + refresh_token`）或 API Key（`ck_` 开头，`X-API-Key + Bearer + X-User-Id: anonymous_<末8位>`）；
+- 新增 `workbuddy_auth.py`：`workbuddy_start_login()` 调 `/v2/plugin/auth/state?platform=workbuddy` 拿登录链接，`workbuddy_poll_login()` 轮询 `/v2/plugin/auth/token?state=`（pending code 11217）并查 `/v2/plugin/login/account` 拿昵称/uid/enterpriseId，`workbuddy_validate_api_key()` / `workbuddy_fetch_models()` 走 `GET /v3/config`；`WorkBuddyTokenRefresher` 用 `X-Refresh-Token + X-Auth-Refresh-Source: plugin` 调 `/v2/plugin/auth/token/refresh` 自动换新令牌，失败写「请到控制台重新登录」提示；
+- 服务层续期回调改为按渠道类型分发（`workbuddy` 走 WorkBuddyTokenRefresher，其余走 DeepSeekTokenRefresher），请求失败重试与看门狗巡检两条路都会自动续期；
+- 控制台新增「我的 WorkBuddy」页：方式一「浏览器授权登录」（展示官方登录链接 + 新标签打开 + 每 2 秒轮询，成功后自动落库，令牌脱敏显示、自动续期状态、测试连接/重新登录）；方式二「API Key」（需付费订阅，校验 `/v3/config` 通过后绑定）；绑定时拉取账号真实可用模型列表（过滤图片/视频模型），默认附带 `workbuddy → auto` 映射；
+- 新增 `tests/test_v0811_workbuddy.py`（9 个用例：流式解析/请求头与载荷改写/API Key 头与 401/心跳检测/模型提取/授权登录全流程绑定与脱敏/API Key 绑定/令牌续期成功与失败回写/按类型分发），测试 148 个全绿。
+
 ## v0.8.10
 
 修复控制台短信验证码输入框被压成一条细缝没法输入：`.method .btn { width:100% }` 把同一行的「重新发送」按钮撑满，挤压了 `flex:1` 的 `#dsMfaCode`——给按钮加 `width:auto;flex:none;margin-top:0`，输入框加 `min-width:0`。

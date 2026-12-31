@@ -4,11 +4,12 @@
 
 - 定位上对标 [RockChinQ/free-one-api](https://github.com/RockChinQ/free-one-api)，但是 **clean-room 重写**，不复制其任何代码：free-one-api 是 AGPL-3.0（对外提供服务即触发传染），本项目用 MIT，方便你长期迭代、闭源、商用。
 - 技术栈：Python 3.12 + FastAPI + SQLAlchemy 2（async）+ Alembic + uv workspace + pytest。
-- 当前版本 **v0.8.10**，137 个测试全绿。
+- 当前版本 **v0.8.11**，146 个测试全绿。
 - **主要用途：反代 DeepSeek —— 网页版逆向为主（B）、官方 API 为辅（A）**：
   - B：`deepseek-web` 适配器（`userToken` + 本地 wasm 解 PoW + SSE JSON-Patch 增量 + 多轮会话复用，支持深度思考/联网搜索/专家模式组合），部署见 [docs/deepseek-web.md](docs/deepseek-web.md)；
   - A：`deepseek` 适配器（官方 API，带 tools/thinking，Claude Code 经 `/v1/messages` 直连），部署见 [docs/deepseek.md](docs/deepseek.md)；
-  - 两个渠道用同一客户端模型名 + 不同 priority 即构成「B 主 A 辅」自动兜底：纯对话先走网页版，失败同请求切换到官方 API；带 `tools` 的请求凭**能力过滤**自动跳过网页版直达官方 API。
+  - W：`workbuddy` 适配器（腾讯 WorkBuddy，直连 `/v2/chat/completions`，**原生 tools / 思考流**，控制台「我的 WorkBuddy」浏览器授权登录一次后自动续期，也支持 API Key）；
+- 两个渠道用同一客户端模型名 + 不同 priority 即构成「B 主 A 辅」自动兜底：纯对话先走网页版，失败同请求切换到官方 API；带 `tools` 的请求凭**能力过滤**自动跳过网页版直达官方 API。
 
 ## 多用户与隔离（v0.6+）
 
