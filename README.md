@@ -65,7 +65,7 @@ RevGate 是一个自建、可插拔、支持 **OpenAI / Anthropic 双协议** �
 
 | 适配器类型 | 说明 | Tools / 思考流 | 亮点 |
 |---|---|---|---|
-| `deepseek-web` | DeepSeek 网页版逆向（chat.deepseek.com） | 纯对话 | `userToken` + 本地 wasm 解 PoW + SSE 增量 + 多轮会话复用，深度思考 / 联网搜索 / 专家模式 |
+| `deepseek-web` | DeepSeek 网页版逆向（chat.deepseek.com） | 纯对话 | 控制台扫码 / 浏览器脚本一键回传 `userToken`（复用已登录会话、不影响手机端）+ 本地 wasm 解 PoW + SSE 增量 + 多轮会话复用，深度思考 / 联网搜索 / 专家模式 |
 | `deepseek` | DeepSeek 官方 API | ✅ / ✅ | 官方 Key 直连，支持 `thinking` ↔ `reasoning_content` |
 | `workbuddy` | 腾讯 WorkBuddy（workbuddy.cn） | ✅ / ✅ | OAuth 插件授权登录 + 自动续期；API Key 兜底；原生 function calling；一账号 42+ 模型 |
 | `doubao-web` | 豆包网页版逆向（www.doubao.com） | 纯对话（思考流）/ 工具调用提示词模拟 | 控制台扫码一键绑定（自动取 Cookie）、Cookie 直连 SSE；深度思考开关（`doubao-web-think`）；一账号无限对话 |

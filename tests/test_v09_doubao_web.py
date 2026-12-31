@@ -332,3 +332,51 @@ def test_doubao_bind_token_script_roundtrip(app, client):
     # OPTIONS 预检返回 204 + CORS
     pre = client.options("/api/me/doubao/bind-cookie")
     assert pre.status_code == 204 and pre.headers.get("access-control-allow-origin") == "*"
+
+
+# ---------------------------------------------------------------- DeepSeek 浏览器脚本一键回传
+def test_deepseek_bind_token_script_roundtrip(app, client, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from revgate_server import deepseek_auth, routes_user
+
+    r = client.post("/api/auth/register", json={"username": "dstok", "email": "dstok@example.com", "password": "password123"})
+    assert r.status_code == 200, r.text
+
+    seen_tokens: list[str] = []
+    validated = {"token": "ds-user-token-abcdefghijklmnop123456"}
+
+    async def fake_validate(tok: str):
+        seen_tokens.append(tok)
+        return None if tok == validated["token"] else "userToken 无效或已失效（INVALID_TOKEN），请重新登录获取"
+
+    monkeypatch.setattr(routes_user, "deepseek_validate_token", fake_validate)
+
+    gen = client.post("/api/me/deepseek/bind-token")
+    assert gen.status_code == 200, gen.text
+    d = gen.json()
+    token, script = d["token"], d["script"]
+    assert token and "bind-cookie" in script and "userToken" in script and "localStorage" in script
+    assert client.get(f"/api/me/deepseek/bind-token/{token}").json()["status"] == "pending"
+
+    anon = TestClient(app)
+    # 无效 userToken → 400，且 token 不消耗，可重试
+    bad = anon.post("/api/me/deepseek/bind-cookie", content=json.dumps({"token": token, "user_token": "bad-token"}), headers={"content-type": "text/plain"})
+    assert bad.status_code == 400 and "无效" in bad.json()["detail"]
+    assert bad.headers.get("access-control-allow-origin") == "*"
+    assert client.get(f"/api/me/deepseek/bind-token/{token}").json()["status"] == "pending"
+
+    ok = anon.post("/api/me/deepseek/bind-cookie", content=json.dumps({"token": token, "user_token": validated["token"]}), headers={"content-type": "text/plain"})
+    assert ok.status_code == 200, ok.text
+    j = ok.json()
+    assert j["ok"] is True and j["method"] == "bind-token"
+    ch = j["channel"]
+    assert ch["type"] == "deepseek-web"
+    assert validated["token"] not in json.dumps(ch)  # user_token 已脱敏
+    assert seen_tokens == ["bad-token", validated["token"]]
+
+    assert client.get(f"/api/me/deepseek/bind-token/{token}").json()["status"] == "done"
+    again = anon.post("/api/me/deepseek/bind-cookie", content=json.dumps({"token": token, "user_token": validated["token"]}), headers={"content-type": "text/plain"})
+    assert again.status_code == 400 and "已使用" in again.json()["detail"]
+    pre = client.options("/api/me/deepseek/bind-cookie")
+    assert pre.status_code == 204 and pre.headers.get("access-control-allow-origin") == "*"

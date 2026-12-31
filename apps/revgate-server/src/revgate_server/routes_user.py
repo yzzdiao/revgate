@@ -1035,6 +1035,109 @@ async def deepseek_qr_cancel(request: Request, session_id: str, user: User = Dep
 
 
 # ---------------------------------------------------------------------------
+# 我的 DeepSeek：已登录浏览器一键发送 userToken（一次性令牌，跨源 text/plain 回传）
+# ---------------------------------------------------------------------------
+
+_DS_BIND_TOKENS: dict[str, dict[str, Any]] = {}
+DS_BIND_TOKEN_TTL = 300.0
+
+
+def _deepseek_bind_script(token: str, base: str) -> str:
+    """生成可在已登录 chat.deepseek.com 的 DevTools Console 里直接运行的绑定脚本。"""
+    return (
+        "(async () => {\n"
+        "  const API = " + json.dumps(base.rstrip('/')) + ";\n"
+        "  const TOKEN = " + json.dumps(token) + ";\n"
+        "  const read = () => {\n"
+        "    try {\n"
+        "      const raw = window.localStorage.getItem('userToken') || '';\n"
+        "      if (!raw) return '';\n"
+        "      if (raw.startsWith('{')) { const o = JSON.parse(raw); return (o && o.value) || ''; }\n"
+        "      return raw;\n"
+        "    } catch (e) { return ''; }\n"
+        "  };\n"
+        "  let ut = (read() || '').trim();\n"
+        "  if (!ut || ut.length < 20) {\n"
+        "    ut = (prompt('自动读取 userToken 失败（可能还没登录或页面结构变了）。请在本页 F12 → Application → Local Storage → chat.deepseek.com 复制 userToken 的值粘贴到下面：', ut || '') || '').trim();\n"
+        "  }\n"
+        "  if (!ut) { console.error('没有拿到 userToken，已取消'); return; }\n"
+        "  try {\n"
+        "    const res = await fetch(API + '/api/me/deepseek/bind-cookie', {\n"
+        "      method: 'POST', headers: { 'Content-Type': 'text/plain' },\n"
+        "      body: JSON.stringify({ token: TOKEN, user_token: ut })\n"
+        "    });\n"
+        "    const d = await res.json().catch(() => ({}));\n"
+        "    if (res.ok && d.ok) { console.log('RevGate DeepSeek 绑定成功'); alert('RevGate DeepSeek 绑定成功！可以关闭这个控制台，回到 RevGate 页面查看。'); }\n"
+        "    else { console.error('绑定失败', d); alert('绑定失败：' + (d.detail || JSON.stringify(d))); }\n"
+        "  } catch (e) { console.error(e); alert('绑定请求失败：' + e); }\n"
+        "})();"
+    )
+
+
+@router.post("/me/deepseek/bind-token")
+async def deepseek_bind_token(request: Request, user: User = Depends(get_current_user)) -> dict:
+    """生成一次性「浏览器一键发送 userToken」令牌，返回可粘进 chat.deepseek.com Console 的脚本。"""
+    now = time.monotonic()
+    for k, v in list(_DS_BIND_TOKENS.items()):
+        if now - float(v.get("created", 0)) > DS_BIND_TOKEN_TTL:
+            _DS_BIND_TOKENS.pop(k, None)
+    token = secrets.token_urlsafe(24)
+    _DS_BIND_TOKENS[token] = {"user_id": user.id, "created": now, "done": False}
+    base = os.environ.get("REVGATE_PUBLIC_URL") or "https://revgate.gatsbyzz.site"
+    return {"token": token, "expires_in": int(DS_BIND_TOKEN_TTL), "script": _deepseek_bind_script(token, base)}
+
+
+@router.get("/me/deepseek/bind-token/{token}")
+async def deepseek_bind_token_status(token: str, user: User = Depends(get_current_user)) -> dict:
+    ent = _DS_BIND_TOKENS.get(token)
+    if ent is None or ent.get("user_id") != user.id:
+        return {"status": "pending"}
+    if ent.get("done"):
+        return {"status": "done"}
+    if time.monotonic() - float(ent.get("created", 0)) > DS_BIND_TOKEN_TTL:
+        _DS_BIND_TOKENS.pop(token, None)
+        return {"status": "expired"}
+    return {"status": "pending"}
+
+
+@router.api_route("/me/deepseek/bind-cookie", methods=["POST", "OPTIONS"])
+async def deepseek_bind_cookie(request: Request):
+    """跨源（chat.deepseek.com 页面脚本）回传 userToken：一次性 token 鉴权，text/plain 免预检。"""
+    from fastapi.responses import JSONResponse
+
+    if request.method == "OPTIONS":
+        return Response(status_code=204, headers=_CORS_ANY)
+    raw = await request.body()
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw else {}
+    except (ValueError, UnicodeDecodeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    token = str(data.get("token") or "").strip()
+    user_token = str(data.get("user_token") or "").strip()
+    ent = _DS_BIND_TOKENS.get(token)
+    if ent is None or ent.get("done"):
+        return JSONResponse(status_code=400, content={"detail": "绑定令牌无效或已使用，请回到 RevGate 控制台重新生成脚本"}, headers=_CORS_ANY)
+    if time.monotonic() - float(ent.get("created", 0)) > DS_BIND_TOKEN_TTL:
+        _DS_BIND_TOKENS.pop(token, None)
+        return JSONResponse(status_code=400, content={"detail": "绑定令牌已过期（5 分钟有效），请回到 RevGate 控制台重新生成脚本"}, headers=_CORS_ANY)
+    if not user_token:
+        return JSONResponse(status_code=400, content={"detail": "脚本没有拿到 userToken（页面可能未登录）"}, headers=_CORS_ANY)
+    err = await deepseek_validate_token(user_token)
+    if err:
+        return JSONResponse(status_code=400, content={"detail": err}, headers=_CORS_ANY)
+    db = request.app.state.db
+    async with db.session() as s:
+        user = await s.get(User, int(ent["user_id"]))
+    if user is None:
+        return JSONResponse(status_code=400, content={"detail": "用户不存在"}, headers=_CORS_ANY)
+    ch = await _upsert_deepseek_channel(request, user, user_token)
+    ent["done"] = True
+    return JSONResponse(status_code=200, content={"ok": True, "method": "bind-token", "channel": _public_channel(ch)}, headers=_CORS_ANY)
+
+
+# ---------------------------------------------------------------------------
 # 我的 WorkBuddy（腾讯 WorkBuddy 渠道：浏览器授权登录 / API Key）
 # ---------------------------------------------------------------------------
 

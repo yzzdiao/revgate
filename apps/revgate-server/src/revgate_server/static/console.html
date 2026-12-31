@@ -282,7 +282,20 @@
       </div>
       <div id="dsBound"></div>
       <div id="dsBindArea">
-        <div class="notice" style="margin-bottom:16px">三种绑定方式任选：<b>推荐「微信扫码登录」</b>——它是授权式登录，不会影响你手机端 DeepSeek App 的登录状态；<b>「账号密码登录」属于新设备密码登录，会把同一账号的手机端挤下线</b>，不建议常用；粘贴 <span class="mono">userToken</span> 也行。DeepSeek 网页登录态本身不太持久，失效后网关不再自动用密码重登（避免反复踢掉手机端），到本页重新扫码即可。绑定后只创建归属你自己的渠道，其他人看不到。</div>
+        <div class="notice" style="margin-bottom:16px">四种绑定方式任选：最省事的是上方<b>「已登录的浏览器一键发送」</b>，直接复用你电脑上已登录的 DeepSeek 网页会话，不影响手机端；也可以<b>「微信扫码登录」</b>（授权式登录）；<b>「账号密码登录」属于新设备密码登录，会把同一账号的手机端挤下线</b>，不建议常用；粘贴 <span class="mono">userToken</span> 也行。DeepSeek 网页登录态本身不太持久，失效后网关不再自动用密码重登（避免反复踢掉手机端），到本页重新一键发送或扫码即可。绑定后只创建归属你自己的渠道，其他人看不到。</div>
+        <div class="card" style="margin-bottom:16px">
+          <h3 style="margin:0 0 6px">已登录的浏览器一键发送 <span class="chip chip-ok" style="height:20px;margin-left:6px">推荐 · 不影响手机端</span></h3>
+          <p class="muted" style="margin:0 0 12px">不用扫码也不用填密码：直接复用你电脑上已经登录的 <span class="mono">chat.deepseek.com</span> 会话。点按钮生成脚本 → 打开你已登录的 DeepSeek 网页标签页，按 F12 打开 Console 粘贴回车 → 自动读取该页 <span class="mono">localStorage.userToken</span> 回传绑定，不会新增登录设备。</p>
+          <button class="btn btn-primary" id="dsScriptBtn" type="button">生成一键绑定脚本</button>
+          <div id="dsScriptBox" class="hidden" style="margin-top:12px">
+            <textarea id="dsScriptText" rows="11" readonly style="width:100%;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.5"></textarea>
+            <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <button class="btn btn-primary btn-sm" id="dsScriptCopy" type="button">复制脚本</button>
+              <span id="dsScriptStatus" class="muted"></span>
+            </div>
+            <p class="muted" style="margin:8px 0 0">步骤：打开已登录的 <span class="mono">chat.deepseek.com</span> 标签页 → F12 → Console → 粘贴脚本按回车。如果弹窗提示读不到 userToken，从 Application → Local Storage → chat.deepseek.com 复制 <span class="mono">userToken</span> 的值粘进弹窗即可。</p>
+          </div>
+        </div>
         <div class="bind-grid">
           <div class="method" id="dsQrMethod">
             <h3>方式一 · 微信扫码登录 <span class="chip chip-ok" style="height:20px">推荐 · 不影响手机端</span></h3>
@@ -678,6 +691,7 @@ document.querySelector(".side").addEventListener("click", (e) => {
 });
 function switchPage(page) {
   if (page !== "deepseek" && typeof cancelQr === "function") cancelQr();
+  if (page !== "deepseek" && typeof cancelDsScript === "function") cancelDsScript();
   if (page !== "workbuddy" && typeof cancelWbLogin === "function") cancelWbLogin();
   if (page !== "doubao" && typeof cancelDbQr === "function") cancelDbQr();
   if (page !== "doubao" && typeof cancelDbScript === "function") cancelDbScript();
@@ -926,6 +940,46 @@ $("dsPwForm").addEventListener("submit", (e) => {
   if (!account || !password) return toast("请填写手机号（或邮箱）和密码");
   bindDeepSeek({ account, password }, $("dsPwBtn"));
 });
+let DSSCRIPT = { token: null, timer: null };
+function stopDsScriptPolling() {
+  if (DSSCRIPT.timer) { clearInterval(DSSCRIPT.timer); DSSCRIPT.timer = null; }
+}
+function cancelDsScript() { stopDsScriptPolling(); DSSCRIPT.token = null; }
+async function genDsBindScript() {
+  stopDsScriptPolling();
+  const b = $("dsScriptBtn"); b.disabled = true; const old = b.textContent; b.textContent = "生成中…";
+  try {
+    const r = await api("/me/deepseek/bind-token", { method: "POST" });
+    DSSCRIPT.token = r.token;
+    $("dsScriptText").value = r.script || "";
+    $("dsScriptBox").classList.remove("hidden");
+    $("dsScriptStatus").textContent = "等待你在 chat.deepseek.com 页面运行脚本…（5 分钟内有效）";
+    b.textContent = "重新生成脚本";
+    DSSCRIPT.timer = setInterval(async () => {
+      if (!DSSCRIPT.token) return;
+      try {
+        const st = await api(`/me/deepseek/bind-token/${DSSCRIPT.token}`);
+        if (st.status === "done") {
+          stopDsScriptPolling();
+          $("dsScriptBox").classList.add("hidden");
+          toast("已收到你浏览器里的 DeepSeek userToken，自动绑定成功", 3600);
+          await loadDeepSeek();
+        } else if (st.status === "expired") {
+          stopDsScriptPolling();
+          $("dsScriptStatus").textContent = "脚本已过期，请点「重新生成脚本」";
+        }
+      } catch (e) { /* 忽略瞬时错误，下次再查 */ }
+    }, 2000);
+  } catch (e) {
+    toast("生成脚本失败: " + e.message, 4500);
+  } finally { b.disabled = false; b.textContent = old; }
+}
+$("dsScriptBtn").addEventListener("click", genDsBindScript);
+$("dsScriptCopy").addEventListener("click", () => {
+  const v = $("dsScriptText").value;
+  if (v) copyText(v, "脚本已复制，去 chat.deepseek.com 的 Console 粘贴运行");
+});
+
 $("dsTokenForm").addEventListener("submit", (e) => {
   e.preventDefault();
   const user_token = $("dsToken").value.trim();

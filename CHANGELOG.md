@@ -1,5 +1,14 @@
 # 变更日志
 
+## v0.9.3
+
+DeepSeek 渠道同样支持「已登录浏览器一键发送 userToken」：直接复用你电脑上已登录的 chat.deepseek.com 会话，不再手动复制 localStorage：
+
+- 新增 `POST /api/me/deepseek/bind-token`（一次性令牌 5 分钟有效、仅本人可查）返回可粘进 `chat.deepseek.com` DevTools Console 的脚本；`GET /api/me/deepseek/bind-token/{token}` 供控制台轮询绑定状态；
+- 新增 `POST/OPTIONS /api/me/deepseek/bind-cookie`：`text/plain` 简单请求 + CORS `*`，仅凭一次性令牌鉴权；脚本自动读取当前页 `localStorage.userToken`（兼容 `{"value": "..."}` 的 JSON 包装），读不到时弹窗让用户手动粘贴；服务端复用 `deepseek_validate_token` 校验有效性，通过后自动创建/更新该用户的 `deepseek-web` 渠道并消耗令牌（校验失败不消耗令牌，可修正后重试）；
+- 控制台「我的 DeepSeek」新增「已登录的浏览器一键发送」卡片（置顶于扫码/密码/粘贴令牌三种方式之上），生成脚本 → 在 DeepSeek 网页 Console 运行 → 页面自动轮询到已绑定；原扫码、密码登录、粘贴 userToken 全部保留；
+- 新增往返测试（token 生成/pending、无效 userToken 400 不消耗令牌、跨源无登录态回传成功建 `deepseek-web` 渠道并脱敏、单次使用、OPTIONS 预检）。
+
 ## v0.9.2
 
 豆包渠道新增「已登录浏览器一键发送 Cookie」，直接复用你电脑上现有的豆包网页会话（不新增登录设备）：
