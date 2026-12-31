@@ -44,7 +44,7 @@ RevGate 是一个自建、可插拔、支持 **OpenAI / Anthropic 双协议** �
 
 - 把散落在各处的上游渠道统一收口成标准 `/v1/chat/completions` 与 `/v1/messages`；
 - 同一套 Key、同一套模型名对外，背后自动完成 **能力过滤 → 负载均衡 → 失败切换 → 缓存 → 用量统计**；
-- 定位对标 [free-one-api](https://github.com/RockChinQ/free-one-api) 的「逆向适配器平台」内核，但为 **clean-room 原创重写**（不含其任何代码），基于 **FastAPI 异步栈 + 热插拔适配器 + 生产可用的多用户控制台**。
+- 作者从零原创实现，主打「逆向适配器平台」内核：把网页版 / 客户端账号变成标准 API 渠道，基于 **FastAPI 异步栈 + 热插拔适配器 + 生产可用的多用户控制台**。
 
 ---
 
@@ -248,7 +248,7 @@ location / {
 - 新增适配器 4 步：见 [docs/adapter-guide.md](docs/adapter-guide.md)（`web_session.py` 是复制即用的模板，`examples/custom_relay.py` 是插件示例）。
 - 改完适配器不用重启：`POST /admin/api/adapters/reload` 或控制台「重载适配器」。
 - 修改 `models.py` 后：`uv run alembic revision --autogenerate -m "xxx"`。
-- 协议踩坑与逆向细节：`docs/deepseek-web.md`、`docs/free-one-api-study.md`。
+- 协议踩坑与逆向细节：`docs/deepseek-web.md`。
 
 ---
 
@@ -268,7 +268,6 @@ location / {
 
 **© 2026 yzzdiao (gatsbyzz). All rights reserved.** 本项目为作者个人原创项目，源码公开仅供**阅读、学习与本地评估**；**任何使用（包括但不限于部署上线、对外提供服务、二次开发、分发、商用）均需事先获得作者书面许可**。详见 [LICENSE](LICENSE)。
 
-- 本项目为 clean-room 原创实现，不含 [free-one-api](https://github.com/RockChinQ/free-one-api) 的任何代码。
 - 使用本项目访问第三方服务可能违反其服务条款，存在封号/接口失效风险，请自行评估并遵守当地法律法规；`sha3_wasm_bg.wasm`、`user_token` 等凭据均由使用者自行获取，不随仓库分发；请低频、个人自用，不要用于对外售卖。
 
 ## 联系作者

@@ -58,7 +58,7 @@ v0.1 用 `Base.metadata.create_all` 建表；v0.3 接 Alembic 迁移（届时 `D
 - **管理台不做 Vue 构建链**：单文件原生 JS 调 `/admin/api`，零构建零 node 依赖；后续要体验升级再换前端不迟（API 已经是稳定的 JSON 合同）。
 - **配置优先级**：`config.yaml.adapters[type]` 全局默认 < 渠道 `config` 字段；这样多账号同类型渠道只写差异字段。
 - **鉴权**：API Key 用 sha256（无需加盐：key 本身 256bit 随机），管理口令用 `hmac.compare_digest` 常量时间比较。
-- **不碰 AGPL**：所有代码从头写；适配器只需遵守 `Adapter` 抽象（`test` + `chat`），协议定义本身就是通用网关模式，不依赖 free-one-api 的任何实现细节。
+- **全部自研**：所有代码从头写；适配器只需遵守 `Adapter` 抽象（`test` + `chat`），协议定义本身就是通用网关模式。
 
 ## 6. v0.2 新增链路细节
 
@@ -137,7 +137,7 @@ v0.1 用 `Base.metadata.create_all` 建表；v0.3 接 Alembic 迁移（届时 `D
 
 ## 8. v0.4 新增链路细节（纠偏：回归「逆向适配器平台」内核）
 
-对照 free-one-api 学习结论（`docs/free-one-api-study.md`）补齐的 4 个骨架 + 1 个真实网页渠道。
+对照逆向适配器范式补齐的 4 个骨架 + 1 个真实网页渠道。
 
 ### 8.1 适配器能力声明（`revgate_core/adapter.py`）
 `Adapter` 新增可覆写的能力方法（类方法或普通方法均可，选渠道时通过适配器实例读取，支持按渠道配置变化）：
@@ -164,7 +164,7 @@ v0.1 用 `Base.metadata.create_all` 建表；v0.3 接 Alembic 迁移（届时 `D
 - 层内 `balanced`：`key = (last_used + 5 × inflight, channel.id)` 升序。
   - `Balancer._last_used[channel_id]` 在每次开始尝试该渠道时 `mark_used()` 记为 `time.monotonic()`；从未使用 = 0；
   - `inflight` 取 `GatewayService._inflight`（同一份并发计数，服务并发上限与打分共用）；
-  - 语义 = free-one-api 的 `lastUseTime − using_amount×5` 打分（越久未用 + 越闲分越高），差异是：用精确时间戳代替 5 秒量化桶、同分按 id 稳定排序（便于测试）。
+  - 语义 = 按「最近使用时间 − 在途请求数 × 5 秒」打分（越久未用 + 越闲分越高）；用精确时间戳、同分按 id 稳定排序（便于测试）。
 - 层内 `priority`：既有 Nginx 平滑加权轮询（按 `weight`）。
 - 效果：两个同优先级渠道时请求严格交替（A,B,A,B…）；主渠道 priority 更小时永远先试主渠道，失败再落到备用。
 

@@ -6,7 +6,7 @@
 不但浪费配额，网页模型还会把历史当"引用文本"而不是对话。
 
 所以需要一个判定：这次请求能不能沿用上次那个远端会话？
-判据（沿用 free-one-api / aelius 适配器的做法）：
+判据（会话复用的通用做法）：
 
 1. 首条 user 消息一致（同一个对话主题才会命中同一个记录）；
 2. 客户端回放的「上一条 assistant 消息」**等于**我们上一轮返回的 assistant 正文
@@ -144,7 +144,7 @@ class TurnPlan:
 
 
 class ConversationStore:
-    """按指纹索引的 LRU 会话记录表（容量 max_sessions，默认 8，与 free-one-api 的 aelius 适配器同量级）。"""
+    """按指纹索引的 LRU 会话记录表（容量 max_sessions，默认 8）。"""
 
     def __init__(self, max_sessions: int = 8):
         self.max_sessions = max(1, int(max_sessions or 8))

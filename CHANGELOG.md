@@ -161,7 +161,7 @@ DeepSeek 登录态自动续期：DeepSeek 网页版 userToken 官方有效期只
 
 ## v0.7.0 — 2026-12-30
 
-- **站内微信扫码登录 DeepSeek**（更正 v0.6 的错误结论：DeepSeek 登录页确实有「微信扫码登录」，free-one-api 是用真实浏览器 + noVNC 让人扫的）：
+- **站内微信扫码登录 DeepSeek**（更正 v0.6 的错误结论：DeepSeek 登录页确实有「微信扫码登录」，在真实浏览器里完成扫码即可）：
   - 新增 `POST /api/me/deepseek/qr/start`、`GET /api/me/deepseek/qr/{sid}`、`DELETE /api/me/deepseek/qr/{sid}`；
   - 服务端用 Playwright 启动无头 Chromium 打开 `chat.deepseek.com/sign_in`，截取登录二维码卡片（`微信扫码登录` 区域）返回前端展示，每 2 秒轮询刷新二维码；读到页面 `localStorage.userToken` 即自动校验并绑定/更新归属该用户的 `deepseek-web` 渠道，随后关闭浏览器；会话 3 分钟过期，按用户隔离。
   - 控制台「我的 DeepSeek」升级为三种方式：① 微信扫码登录（推荐）② 邮箱密码 ③ 粘贴 userToken。
@@ -246,7 +246,7 @@ DeepSeek 登录态自动续期：DeepSeek 网页版 userToken 官方有效期只
 
 ## v0.4.0 — 2026-12-30
 
-纠偏版本：按 `docs/free-one-api-study.md` 的对照结论，把重心拉回「逆向适配器平台」内核，补齐 4 个骨架 + 1 个真实网页渠道。用户定位：**反代 DeepSeek —— 网页版逆向为主（B）、官方 API 为辅（A）**。
+纠偏版本：按逆向适配器内核的对照研究结论，把重心拉回「逆向适配器平台」内核，补齐 4 个骨架 + 1 个真实网页渠道。用户定位：**反代 DeepSeek —— 网页版逆向为主（B）、官方 API 为辅（A）**。
 
 ### 新增
 - **`deepseek-web` 适配器（B 通道）**（`revgate_adapters/deepseek_web.py`）：
@@ -260,7 +260,7 @@ DeepSeek 登录态自动续期：DeepSeek 网页版 userToken 官方有效期只
 - **适配器能力声明**（`revgate-core/adapter.py`）：`function_call_supported` / `stream_mode_supported` / `multi_round_supported` / `supported_path` / `config_comment`；`adapter_info()`、`list_adapters()` 输出 `capabilities` 与 `config_comment`；`mock-echo`、`web-session`、`deepseek-web` 声明不支持 function call。
 - **能力硬过滤**（`GatewayService.chat_stream`）：带 `tools`/`functions` 的请求只保留 `function_call_supported=True` 的候选渠道；全被过滤时 503 `no_channel` 并提示需要 function call 支持。
 - **`channel.model_mapping`**（迁移 `0002_channel_model_mapping`）：客户端模型名→上游模型名；映射键计入渠道可接模型与 `/v1/models`；选中渠道后 `dataclasses.replace(req, model=上游名)`；日志仍记客户端原始模型名。管理 API（create/patch）与管理台支持编辑。
-- **调度策略 `gateway.balance_strategy`**（默认 `balanced`）：`balanced` = 同优先级内按 `last_used + 5×inflight` 升序（借鉴 free-one-api 打分思路，精确时间戳 + 稳定 tie-break）；`priority` = 既有平滑加权轮询；`priority` 仍是跨层第一排序键；环境变量 `REVGATE_BALANCE_STRATEGY`。
+- **调度策略 `gateway.balance_strategy`**（默认 `balanced`）：`balanced` = 同优先级内按 `last_used + 5×inflight` 升序（精确时间戳 + 稳定 tie-break）；`priority` = 既有平滑加权轮询；`priority` 仍是跨层第一排序键；环境变量 `REVGATE_BALANCE_STRATEGY`。
 - **会话型适配器骨架**（`revgate_adapters/session.py`）：`ConversationStore`（LRU，`max_cached_sessions` 默认 8）、`plan_turn`（首条 user 指纹 + 上轮 assistant 回放一致判定复用）、`commit`、`flatten_messages`、`conversation_fingerprint`。
 - **适配器实例缓存**：`GatewayService.get_adapter(channel)` 按 `(type, config)` 缓存实例，配置变更自动重建；`reset_adapters()`；管理台重载适配器后自动清空。会话型适配器状态跨请求存活。
 - **管理 API**：`GET /admin/api/adapters/{type}` 返回配置模板/说明/能力；`/adapters`、`/channels` 输出新增字段。

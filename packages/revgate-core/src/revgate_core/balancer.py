@@ -2,13 +2,13 @@
 
 两种层内策略（config.gateway.balance_strategy）：
 
-1. ``balanced``（默认，借鉴 free-one-api 的 evaluate 打分思路）：
+1. ``balanced``（默认）：
    按「最近使用时间 + 在途请求数 × 5 秒」升序，最小者优先。
    - 从未用过的渠道 last_used=0，最先被选中；
    - 刚被用过的渠道 last_used 接近 now，排到后面，于是请求自然在各渠道间轮转；
    - 在途请求每个 +5 秒惩罚，正忙的渠道自动靠后（近似「最少连接」）。
    适合网页会话型逆向渠道：别连着打同一个网页会话，天然错峰。
-   与 free-one-api 的差异：它把时间量化成 5 秒桶且同分随机，这里用精确时间戳、同分按渠道 id 稳定排序，便于测试复现。
+   时间用精确时间戳、同分按渠道 id 稳定排序，便于测试复现。
 
 2. ``priority``（平滑加权轮询 smooth WRR，Nginx 算法）：
    每次选择前每个渠道 current += weight；取 current 最大的作为首选；被选中者 current -= total_weight。

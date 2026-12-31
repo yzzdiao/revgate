@@ -1,6 +1,6 @@
 """DeepSeek 网页版（chat.deepseek.com）逆向适配器 —— RevGate 的「B 通道」。
 
-协议要点（2026-09 由社区逆向验证；RevGate 按行为规格 clean-room 重写，未拷贝任何上游代码）：
+协议要点（2026-09 由社区逆向验证的行为规格，RevGate 独立实现）：
 
 1. 鉴权：``Authorization: Bearer <userToken>``，userToken 来自浏览器 localStorage（JSON 的 value 字段）。
    另需 ``x-client-platform: web / x-client-version / x-client-locale / x-client-bundle-id`` 几个头。
