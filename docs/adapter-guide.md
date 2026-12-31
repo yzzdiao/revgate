@@ -104,6 +104,7 @@ assert "".join(d.content or "" for d in deltas) == "hi"
 | `openai-compat` | 任意 OpenAI 兼容上游（正规渠道） | `base_url`, `api_key`, `models`, `timeout` |
 | `deepseek` | DeepSeek 官方专用 API（A 通道；继承 openai-compat，默认思考参数，支持 function calling） | `api_key`（必填）, `base_url`, `models`, `thinking`, `reasoning_effort`, `timeout` |
 | `deepseek-web` | DeepSeek 网页版逆向（B 通道；wasm PoW + SSE 增量 + 会话复用；**不支持 function calling**） | `user_token`（必填）, `pow_wasm`（必填，本机 wasm 路径）, `base_url`, `models`, `max_cached_sessions`, `timeout`, `cookie` |
+| `doubao-web` | 豆包网页版逆向（Cookie + SSE 增量 + 深度思考；**不支持原生 function calling**，带 tools 时网关做提示词模拟） | `cookie`（必填，含 `sessionid`）, `ms_token`（可选）, `base_url`, `models`, `timeout`, `max_prompt_chars`, `test_prompt`（留空则心跳只做格式体检，不污染对话） |
 | `web-session` | 网页会话型逆向模板（改造成具体站点；不支持 function calling） | `base_url`, `path`, `token`, `headers`, `models` |
 | `mock-echo` | 本地回显，联调/测试 | `models`, `prefix` |
 | `my-relay` | `examples/custom_relay.py` 示例插件 | `base_url`, `api_key`, `extra_headers`, `models` |

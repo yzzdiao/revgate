@@ -1,0 +1,233 @@
+"""v0.9.0 豆包网页版渠道：适配器协议（Cookie + samantha SSE）、控制台绑定接口。"""
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+from revgate_core import AdapterError, ChatRequest, get_adapter_class
+from revgate_adapters.doubao_web import (
+    DoubaoWebAdapter,
+    LOGIN_EXPIRED_HINT,
+    parse_cookie,
+    parse_event,
+)
+
+
+def _ev(event_type: int, event_data) -> str:
+    return "data: " + json.dumps({"event_type": event_type, "event_data": event_data}, ensure_ascii=False)
+
+
+def _sse(lines: list[str]) -> bytes:
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _msg(content: dict, content_type: int = 10000, reply_id: str = "1") -> dict:
+    return {"message": {"content": json.dumps(content, ensure_ascii=False), "content_type": content_type, "reply_id": reply_id}}
+
+
+async def _collect(adapter, req):
+    return [d async for d in adapter.chat(req)]
+
+
+def _adapter(handler, **cfg):
+    base = {"cookie": "sessionid=sess-123456; ttwid=t-1; passport_csrf_token=csrf-abc", "_transport": httpx.MockTransport(handler)}
+    base.update(cfg)
+    return DoubaoWebAdapter(base)
+
+
+# ---------------------------------------------------------------- 纯函数
+def test_parse_cookie_and_register():
+    c = parse_cookie("a=1; b=2=3;; c=4")
+    assert c == {"a": "1", "b": "2=3", "c": "4"}
+    cls = get_adapter_class("doubao-web")
+    assert cls is not None and cls.type_name == "doubao-web" and cls.__name__ == "DoubaoWebAdapter"
+    assert cls.function_call_supported() is False
+    assert cls.emulated_function_call() is True
+    assert cls.multi_round_supported() is True
+
+
+def test_parse_event_variants():
+    kind, ds, err = parse_event(json.loads(_ev(2001, _msg({"text": "你好"}, 10000))[6:]))
+    assert (kind, err) == ("delta", None) and ds[0].content == "你好"
+
+    # content_type=2008 深度思考：think + 可能夹带正文
+    kind, ds, _ = parse_event({"event_type": 2001, "event_data": {"message": {"content": json.dumps({"think": "想", "text": "答"}), "content_type": 2008}}})
+    assert [d.reasoning for d in ds] == ["想", None] and ds[1].content == "答"
+
+    # content_type=10040 思考块（event_data 为 JSON 字符串也要能解析）
+    ev = {"event_type": "2001", "event_data": json.dumps(_msg({"think": "推理"}, 10040))}
+    kind, ds, _ = parse_event(ev)
+    assert ds[0].reasoning == "推理"
+
+    # 用户回显 reply_id=0 / 推荐追问 2002 / 结束 2003 / 错误 2005 / 心跳忽略
+    assert parse_event({"event_type": 2001, "event_data": _msg({"text": "问题"}, 10000, reply_id="0")})[0] == "ignore"
+    assert parse_event({"event_type": 2001, "event_data": _msg({"suggest": ["x"]}, 2002)})[0] == "ignore"
+    assert parse_event({"event_type": 2003})[:2] == ("done", [])
+    k, d, e = parse_event({"event_type": 2005, "event_data": {"msg": "boom"}})
+    assert k == "done" and e and "boom" in e
+    assert parse_event({"event_type": 1})[0] == "ignore"
+
+
+# ---------------------------------------------------------------- 适配器
+async def test_chat_stream_payload_params_headers_and_deltas():
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = request.url
+        seen["headers"] = dict(request.headers)
+        seen["payload"] = json.loads(request.content)
+        body = _sse([
+            "event: message",
+            _ev(1, {}),  # 心跳
+            "",
+            "event: message",
+            _ev(2001, _msg({"text": "历史回显"}, 10000, reply_id="0")),
+            "",
+            "event: message",
+            _ev(2001, _msg({"think": "先想一想"}, 10040)),
+            "",
+            "event: message",
+            _ev(2001, _msg({"text": "豆包"}, 10000)),
+            "",
+            "event: message",
+            _ev(2001, _msg({"text": "你好！"}, 2001)),
+            "",
+            "event: message",
+            _ev(2003, {}),
+        ])
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    adapter = _adapter(handler)
+    req = ChatRequest(model="doubao-web-think", messages=[
+        {"role": "system", "content": "你是助手"},
+        {"role": "user", "content": "打个招呼"},
+    ])
+    out = await _collect(adapter, req)
+    text = "".join(d.content or "" for d in out)
+    think = "".join(d.reasoning or "" for d in out)
+    assert text == "豆包你好！"
+    assert think == "先想一想"
+    assert out[-1].finish_reason == "stop"
+
+    q = seen["url"].params
+    assert seen["url"].host == "www.doubao.com" and seen["url"].path == "/samantha/chat/completion"
+    assert q["aid"] == "497858" and q["samantha_web"] == "1" and q["device_platform"] == "web"
+    assert q["fp"] and q["web_tab_id"] and q["device_id"] == q["tea_uuid"]
+    assert "msToken" not in q  # Cookie 里没有 msToken 就不带
+    assert seen["headers"]["x-tt-passport-csrf-token"] == "csrf-abc"
+    assert seen["headers"]["agw-js-conv"] == "str"
+    assert "sessionid=sess-123456" in seen["headers"]["cookie"]
+    payload = seen["payload"]
+    assert payload["completion_option"]["use_deep_think"] is True
+    content = json.loads(payload["messages"][0]["content"])
+    assert "打个招呼" in content["text"] and "你是助手" in content["text"]
+    assert payload["messages"][0]["content_type"] == 2001
+    assert payload["local_conversation_id"] and payload["local_message_id"]
+
+
+async def test_chat_deep_think_flag_and_ms_token_from_cookie():
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["params"] = request.url.params
+        seen["payload"] = json.loads(request.content)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_sse([
+            "event: message", _ev(2001, _msg({"text": "ok"}, 10000)), "", "event: message", _ev(2003, {}),
+        ]))
+
+    adapter = _adapter(handler, cookie="sessionid=s1; msToken=MT-real")
+    await _collect(adapter, ChatRequest(model="doubao-web", messages=[{"role": "user", "content": "hi"}]))
+    assert seen["params"]["msToken"] == "MT-real"
+    assert seen["payload"]["completion_option"]["use_deep_think"] is False
+
+    # 请求 extra 显式覆盖
+    await _collect(adapter, ChatRequest(model="doubao-web", messages=[{"role": "user", "content": "hi"}], extra={"deep_think": True}))
+    assert seen["payload"]["completion_option"]["use_deep_think"] is True
+
+
+async def test_chat_non_sse_errors_translated():
+    def auth_handler(request):
+        return httpx.Response(200, headers={"content-type": "application/json"}, content=json.dumps({"code": 710012001, "msg": "登录已过期"}).encode())
+
+    with pytest.raises(AdapterError) as ei:
+        await _collect(_adapter(auth_handler), ChatRequest(model="doubao-web", messages=[{"role": "user", "content": "hi"}]))
+    assert "重新粘贴" in str(ei.value) and "sessionid" in str(ei.value)
+
+    def risk_handler(request):
+        return httpx.Response(200, headers={"content-type": "application/json"}, content=json.dumps({"code": 710022004, "msg": "验证码"}).encode())
+
+    with pytest.raises(AdapterError) as ei2:
+        await _collect(_adapter(risk_handler), ChatRequest(model="doubao-web", messages=[{"role": "user", "content": "hi"}]))
+    assert "风控" in str(ei2.value)
+
+    def gateway_err_handler(request):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=b"event: gateway-error\ndata: {\"code\": 1001, \"message\": \"session expired\"}\n\n")
+
+    with pytest.raises(AdapterError) as ei3:
+        await _collect(_adapter(gateway_err_handler), ChatRequest(model="doubao-web", messages=[{"role": "user", "content": "hi"}]))
+    assert "登录态已失效" in str(ei3.value)
+
+
+async def test_chat_empty_stream_and_missing_cookie():
+    with pytest.raises(AdapterError) as ei:
+        await _collect(DoubaoWebAdapter({"cookie": "ttwid=abc"}), ChatRequest(model="doubao-web", messages=[{"role": "user", "content": "hi"}]))
+    assert "sessionid" in str(ei.value)
+
+    def empty(request):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=b"event: message\ndata: {\"event_type\": 2003, \"event_data\": {}}\n\n")
+
+    with pytest.raises(AdapterError) as ei2:
+        await _collect(_adapter(empty), ChatRequest(model="doubao-web", messages=[{"role": "user", "content": "hi"}]))
+    assert "空响应" in str(ei2.value)
+
+
+async def test_test_method_format_only_and_http_error():
+    ok, msg = await DoubaoWebAdapter({"cookie": "ttwid=abc"}).test()
+    assert ok is False and "sessionid" in msg
+    # 默认不发消息（不打网络）：传输层一旦被调用就报错
+    def boom(request):
+        raise AssertionError("默认 test() 不应联网")
+
+    ok, msg = await _adapter(boom).test()
+    assert ok is True and msg == "ok"
+
+    # 配置了 test_prompt 才联网探活
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_sse(["event: message", _ev(2001, _msg({"text": "pong"})), ""]))
+
+    ok, msg = await _adapter(handler, test_prompt="ping").test()
+    assert ok is True
+
+
+# ---------------------------------------------------------------- 控制台绑定
+def test_doubao_bind_endpoint_creates_channel_and_masks_cookie(client):
+    r = client.post("/api/auth/register", json={"username": "dbuser", "email": "db@example.com", "password": "password123"})
+    assert r.status_code == 200, r.text
+
+    # 缺少 sessionid 被拒
+    bad = client.post("/api/me/doubao/bind", json={"cookie": "ttwid=abc; foo=bar"})
+    assert bad.status_code == 400 and "sessionid" in bad.json()["detail"]
+
+    cookie = "sessionid=sess-abcdef123456; ttwid=t-1; passport_csrf_token=csrf-1"
+    r = client.post("/api/me/doubao/bind", json={"cookie": cookie})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["ok"] is True and body["method"] == "cookie"
+    ch = body["channel"]
+    assert ch["type"] == "doubao-web"
+    assert "doubao-web" in ch["models"] and "doubao-web-think" in ch["models"]
+    assert ch["model_mapping"]["doubao"] == "doubao-web"
+    # cookie 已脱敏，不返回原文
+    assert "sess-abcdef123456" not in json.dumps(body)
+    assert ch["config"]["cookie"] == "sessionid=...rf-1"
+
+    # 再绑定一次是更新同一条渠道，不会重复建
+    r2 = client.post("/api/me/doubao/bind", json={"cookie": "sessionid=only-session-value-12345678", "ms_token": "MT-2"})
+    assert r2.status_code == 200
+    chs = client.get("/api/me/channels").json()["items"]
+    assert len([c for c in chs if c["type"] == "doubao-web"]) == 1
+    db_ch = [c for c in chs if c["type"] == "doubao-web"][0]
+    assert db_ch["name"] == "doubao-dbuser"
+    assert db_ch["config"]["cookie"] == "sessionid=...5678"

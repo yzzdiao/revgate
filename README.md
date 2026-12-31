@@ -31,7 +31,7 @@
 
 - **DeepSeek 网页版**：日常对话无限聊，绑上后直接当 `deepseek-chat` 用；
 - **腾讯 WorkBuddy**：账号自带免费额度，还送 42+ 个模型（DeepSeek-V4.1-Flash、GLM-5.4、Kimi-K3.1-Pro、MiniMax-M4、混元……），**原生支持工具调用与思考流**；
-- **豆包 / Muse 等**：用 `openai-compat` 适配器接你自己的 Key 或网关，或者按 [docs/adapter-guide.md](docs/adapter-guide.md) 写个新适配器，**热加载即生效**；
+- **豆包（内置网页版适配器）**：控制台「我的豆包」粘贴豆包网页版登录 Cookie 即接入，`doubao-web` 快速回答 / `doubao-web-think` 深度思考；**Muse 等**用 `openai-compat` 接你自己的 Key 或网关，或按 [docs/adapter-guide.md](docs/adapter-guide.md) 写个新适配器，**热加载即生效**；
 - 不够时再叠一个 DeepSeek 官方 API 渠道兜底，同一模型名多渠道按优先级自动切换。
 
 > 一句话：**模型来源是你自己的账号，API 出口是你自己的服务器，Key 是你自己发的。**
@@ -57,7 +57,7 @@ RevGate 是一个自建、可插拔、支持 **OpenAI / Anthropic 双协议** �
 - **会话型逆向适配器骨架**：`ConversationStore` 判断能否续用远端会话，能续就续、不能续就全量历史重拼。
 - **多用户隔离**：每人独立 Key、独立上游账号、独立用量，互不串流；管理员一个后台看全局。
 - **完整的「够用」工程化**：模型映射、priority 分层 + 加权轮询 / 最近使用打分、并发上限、TTL 缓存、Key 配额与 RPM、按日用量统计、Alembic 迁移。
-- **单文件控制台**：原生 HTML，无需前端构建，`/admin` 直接打开就能管渠道、管 Key、管用户、管 WorkBuddy 授权登录。
+- **单文件控制台**：原生 HTML，无需前端构建，`/admin` 直接打开就能管渠道、管 Key、管用户、管 WorkBuddy 授权登录、管豆包 Cookie 绑定。
 
 ---
 
@@ -68,7 +68,8 @@ RevGate 是一个自建、可插拔、支持 **OpenAI / Anthropic 双协议** �
 | `deepseek-web` | DeepSeek 网页版逆向（chat.deepseek.com） | 纯对话 | `userToken` + 本地 wasm 解 PoW + SSE 增量 + 多轮会话复用，深度思考 / 联网搜索 / 专家模式 |
 | `deepseek` | DeepSeek 官方 API | ✅ / ✅ | 官方 Key 直连，支持 `thinking` ↔ `reasoning_content` |
 | `workbuddy` | 腾讯 WorkBuddy（workbuddy.cn） | ✅ / ✅ | OAuth 插件授权登录 + 自动续期；API Key 兜底；原生 function calling；一账号 42+ 模型 |
-| `openai-compat` | 任意 OpenAI 兼容上游 | ✅ / ✅ | 透传；豆包、Muse、OneAPI、NewAPI、vLLM、Ollama 都能接 |
+| `doubao-web` | 豆包网页版逆向（www.doubao.com） | 纯对话（思考流）/ 工具调用提示词模拟 | Cookie（`sessionid`）直连 SSE；深度思考开关（`doubao-web-think`）；一账号无限对话 |
+| `openai-compat` | 任意 OpenAI 兼容上游 | ✅ / ✅ | 透传；Muse、OneAPI、NewAPI、vLLM、Ollama 都能接 |
 | `mock-echo` | 本地回显 | — | 本地联调与测试 |
 
 > 渠道可叠加：同一客户端模型名挂多个渠道 + 不同 `priority`，即可实现「网页版为主、官方 API 兜底」。
@@ -119,6 +120,7 @@ revgate/
 │       ├── deepseek_web.py    # 网页版逆向（PoW + SSE + 会话复用）
 │       ├── deepseek.py        # DeepSeek 官方 API
 │       ├── workbuddy.py       # 腾讯 WorkBuddy（直连协议 + 指纹规避）
+│       ├── doubao_web.py      # 豆包网页版逆向（Cookie + SSE + 深度思考）
 │       ├── openai_compat.py   # 任意 OpenAI 兼容上游
 │       └── web_session.py     # 网页会话型适配器模板
 ├── apps/revgate-server/
@@ -148,7 +150,7 @@ uv run pytest -q                          # 154 passed
 
 打开 `http://127.0.0.1:3000/admin`，输入 `admin.token`：
 
-1. **渠道** → 新增渠道（选适配器类型自动带出配置模板）：比如填一个 DeepSeek 网页版 `userToken`，或点「我的 WorkBuddy」扫码授权登录；
+1. **渠道** → 新增渠道（选适配器类型自动带出配置模板）：比如填一个 DeepSeek 网页版 `userToken`，、点「我的 WorkBuddy」扫码授权登录，或在「我的豆包」粘贴豆包网页版 Cookie 绑定；
 2. **令牌** → 生成 API Key（`sk-rev-...`，明文只显示一次）；
 3. 把下面任意客户端的 `base_url` 指过来，开聊。
 
@@ -194,7 +196,7 @@ curl -N http://127.0.0.1:3000/v1/chat/completions \
 
 - **账号体系**：打开控制台即可注册 / 登录（用户名 + 密码，Cookie 会话 30 天）；`/admin` 仍可用 `admin.token` 管理员口令进入。
 - **每人独立令牌**：普通用户的 API Key 只挂在自己名下，只能管自己的令牌、日志与用量；管理员在「令牌 / 用户」页看全局。
-- **每人独立上游**：普通用户在「我的 DeepSeek / 我的 WorkBuddy」自助绑定账号——系统自动创建归属该用户的渠道，其他人的令牌无法路由到它。
+- **每人独立上游**：普通用户在「我的 DeepSeek / 我的 WorkBuddy / 我的豆包」自助绑定账号——系统自动创建归属该用户的渠道，其他人的令牌无法路由到它。
 - **登录安全**：至少带人机验证；WorkBuddy 走官方插件 OAuth 授权登录，自动续期，不用手工贴 token。
 
 ---
@@ -258,6 +260,7 @@ location / {
 - ✅ **v0.4–v0.5**：逆向适配器平台内核、`deepseek-web` 网页版逆向、能力过滤、会话复用、Docker + Nginx 生产部署
 - ✅ **v0.6–v0.8**：多用户账号体系、自助绑定上游、登录安全（人机验证 / 会话管理 / 令牌续期）
 - ✅ **v0.8.11–v0.8.12**：腾讯 WorkBuddy 渠道（OAuth 自动续期 + 原生 tools + 指纹规避）、DeepSeek 禁言中文提示
+- ✅ **v0.9.0**：豆包网页版渠道（`doubao-web` 逆向适配器：Cookie 绑定、SSE 增量、深度思考、工具调用提示词模拟）
 - 🔜 后续：分布式 Postgres 配额、`/v1/responses` 协议、Prometheus 指标、按 Key 计费账单
 
 完整变更见 [CHANGELOG.md](CHANGELOG.md)。

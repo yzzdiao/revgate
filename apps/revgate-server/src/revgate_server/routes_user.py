@@ -558,7 +558,7 @@ def _public_channel(c: Channel) -> dict:
         cfg = json.loads(c.config or "{}")
     except ValueError:
         cfg = {}
-    for _k in ("user_token", "access_token", "refresh_token", "api_key"):
+    for _k in ("user_token", "access_token", "refresh_token", "api_key", "cookie"):
         if cfg.get(_k):
             t = str(cfg[_k])
             cfg[_k] = t[:10] + "..." + t[-4:] if len(t) > 16 else "***"
@@ -1227,6 +1227,85 @@ async def workbuddy_bind_api_key(request: Request, body: dict, user: User = Depe
         models=models or None,
     )
     return {"ok": True, "method": "api-key", "channel": _public_channel(ch)}
+
+
+# ---------------------------------------------------------------------------
+# 我的豆包（豆包网页版 doubao.com 渠道：粘贴浏览器 Cookie 绑定）
+# ---------------------------------------------------------------------------
+
+DOUBAO_WEB_DEFAULT_MODELS = ["doubao-web", "doubao-web-think"]
+DOUBAO_WEB_DEFAULT_MAPPING = {"doubao": "doubao-web", "doubao-think": "doubao-web-think"}
+
+
+async def _upsert_doubao_channel(request: Request, user: User, cookie: str, ms_token: str = "") -> Channel:
+    """把已验证的豆包网页版 Cookie 写入（新建或更新）归属该用户的 doubao-web 渠道。"""
+    channel_config: dict[str, Any] = {
+        "cookie": cookie,
+        "base_url": "https://www.doubao.com",
+        "models": DOUBAO_WEB_DEFAULT_MODELS,
+        "timeout": 300,
+    }
+    if ms_token:
+        channel_config["ms_token"] = ms_token
+    db = request.app.state.db
+    async with db.session() as s:
+        ch = (
+            await s.execute(
+                select(Channel)
+                .where(Channel.owner_user_id == user.id, Channel.type == "doubao-web")
+                .order_by(Channel.id)
+            )
+        ).scalars().first()
+        if ch is None:
+            name = f"doubao-{user.username}"[:64]
+            exists = (await s.execute(select(Channel).where(Channel.name == name))).scalar_one_or_none()
+            if exists is not None:
+                name = f"{name}-{secrets.token_hex(2)}"[:64]
+            ch = Channel(
+                name=name,
+                type="doubao-web",
+                owner_user_id=user.id,
+                config=json.dumps(channel_config, ensure_ascii=False),
+                models=json.dumps(DOUBAO_WEB_DEFAULT_MODELS, ensure_ascii=False),
+                model_mapping=json.dumps(DOUBAO_WEB_DEFAULT_MAPPING, ensure_ascii=False),
+                priority=10,
+                weight=1,
+                enabled=True,
+                healthy=True,
+            )
+            s.add(ch)
+        else:
+            ch.config = json.dumps(channel_config, ensure_ascii=False)
+            if not json.loads(ch.models or "[]"):
+                ch.models = json.dumps(DOUBAO_WEB_DEFAULT_MODELS, ensure_ascii=False)
+            if not (ch.model_mapping and json.loads(ch.model_mapping or "{}")):
+                ch.model_mapping = json.dumps(DOUBAO_WEB_DEFAULT_MAPPING, ensure_ascii=False)
+            ch.enabled = True
+            ch.healthy = True
+            ch.fail_count = 0
+            ch.last_error = None
+        await s.commit()
+        await s.refresh(ch)
+        return ch
+
+
+@router.post("/me/doubao/bind")
+async def doubao_bind(request: Request, body: dict, user: User = Depends(get_current_user)) -> dict:
+    """绑定自己的豆包网页账号：粘贴浏览器 Cookie（必须含 sessionid），可另填 msToken。"""
+    cookie = str(body.get("cookie") or "").strip()
+    ms_token = str(body.get("ms_token") or "").strip()
+    if not cookie:
+        raise HTTPException(status_code=400, detail="请粘贴豆包网页版 Cookie（必须包含 sessionid）")
+    # 允许只粘贴 sessionid 的值
+    if "sessionid=" not in cookie:
+        if cookie.startswith("sessionid") or len(cookie) < 20 or any(c in cookie for c in " ;=\n\r\t"):
+            raise HTTPException(
+                status_code=400,
+                detail="Cookie 里没有找到 sessionid：请在 www.doubao.com 登录后 F12 → Network → 任意请求 → Request Headers 复制整段 Cookie",
+            )
+        cookie = f"sessionid={cookie}"
+    ch = await _upsert_doubao_channel(request, user, cookie, ms_token)
+    return {"ok": True, "method": "cookie", "channel": _public_channel(ch)}
 
 
 @router.post("/me/channels/{channel_id}/test")

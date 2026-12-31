@@ -66,6 +66,11 @@ adapters:
     base_url: https://www.workbuddy.cn
     domain: www.workbuddy.cn
     timeout: 600
+  # 豆包网页版逆向渠道：cookie 填浏览器登录 www.doubao.com 后复制的一整段 Cookie（必须含 sessionid）
+  doubao-web:
+    base_url: https://www.doubao.com
+    models: ["doubao-web", "doubao-web-think"]
+    timeout: 300
   mock-echo:
     models: ["mock-gpt"]
     prefix: "echo: "

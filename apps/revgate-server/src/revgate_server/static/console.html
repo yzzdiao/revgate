@@ -243,6 +243,7 @@
     <button class="nav-item active" data-page="overview"><span class="ico">◫</span>概览</button>
     <button class="nav-item" data-page="deepseek"><span class="ico">◇</span>我的 DeepSeek</button>
     <button class="nav-item" data-page="workbuddy"><span class="ico">◆</span>我的 WorkBuddy</button>
+    <button class="nav-item" data-page="doubao"><span class="ico">✦</span>我的豆包</button>
     <button class="nav-item" data-page="keys"><span class="ico">⌘</span>令牌</button>
     <button class="nav-item" data-page="logs"><span class="ico">≡</span>请求日志</button>
     <button class="nav-item" data-page="security"><span class="ico">⚿</span>账号安全</button>
@@ -343,6 +344,24 @@
             <button class="btn" type="submit" id="wbKeyBtn">用 API Key 绑定</button>
           </form>
         </div>
+      </div>
+    </section>
+
+    <!-- 我的豆包 -->
+    <section id="page-doubao" class="hidden">
+      <div class="section-head">
+        <div><h2>我的豆包</h2><p>绑定豆包网页版（www.doubao.com）账号，仅你的令牌能路由到它，其他用户互相隔离</p></div>
+      </div>
+      <div id="dbBound"></div>
+      <div id="dbBindArea">
+        <div class="notice" style="margin-bottom:16px">豆包网页版用你浏览器里的<b>登录 Cookie</b>接入：在浏览器登录 <span class="mono">www.doubao.com</span> → F12 → Network → 点任意一条请求 → Request Headers 里复制整段 <span class="mono">Cookie</span>（必须含 <span class="mono">sessionid</span>）。绑定后可用的模型：<span class="mono">doubao-web</span>（快速回答）、<span class="mono">doubao-web-think</span>（深度思考），也提供了 <span class="mono">doubao</span> 与 <span class="mono">doubao-think</span> 两个别名。Cookie 失效时到本页重新粘贴一次即可。</div>
+        <form class="method" id="dbCookieForm">
+          <h3>粘贴豆包网页版 Cookie</h3>
+          <p>建议连同 <span class="mono">ttwid</span>、<span class="mono">passport_csrf_token</span> 一起整段复制；只贴 <span class="mono">sessionid</span> 的值也可以。</p>
+          <div class="field"><label for="dbCookie">Cookie</label><textarea id="dbCookie" rows="4" placeholder="sessionid=...; ttwid=...; passport_csrf_token=..."></textarea></div>
+          <div class="field"><label for="dbMsToken">msToken（可选）</label><input id="dbMsToken" type="text" autocomplete="off" placeholder="留空则自动从 Cookie 里取" /></div>
+          <button class="btn btn-primary" type="submit" id="dbBindBtn">绑定豆包</button>
+        </form>
       </div>
     </section>
 
@@ -635,10 +654,10 @@ function switchPage(page) {
   if (page !== "deepseek" && typeof cancelQr === "function") cancelQr();
   if (page !== "workbuddy" && typeof cancelWbLogin === "function") cancelWbLogin();
   document.querySelectorAll(".side .nav-item").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
-  ["overview", "deepseek", "workbuddy", "keys", "logs", "security", "channels", "users"].forEach((p) => {
+  ["overview", "deepseek", "workbuddy", "doubao", "keys", "logs", "security", "channels", "users"].forEach((p) => {
     $("page-" + p).classList.toggle("hidden", p !== page);
   });
-  const loaders = { overview: loadOverview, deepseek: loadDeepSeek, workbuddy: loadWorkBuddy, keys: loadKeys, logs: loadLogs, security: loadSecurity, channels: enterChannels, users: loadUsers };
+  const loaders = { overview: loadOverview, deepseek: loadDeepSeek, workbuddy: loadWorkBuddy, doubao: loadDoubao, keys: loadKeys, logs: loadLogs, security: loadSecurity, channels: enterChannels, users: loadUsers };
   (loaders[page] || (() => {}))();
 }
 
@@ -1017,6 +1036,63 @@ $("wbKeyForm").addEventListener("submit", async (e) => {
   try {
     const r = await api("/me/workbuddy/api-key", { method: "POST", body: JSON.stringify({ api_key }) });
     if (r.ok) { toast("已用 API Key 绑定 WorkBuddy", 3200); $("wbKeyForm").reset(); await loadWorkBuddy(); }
+  } catch (err) { toast("绑定失败: " + err.message, 5000); }
+  finally { btn.disabled = false; btn.textContent = old; }
+});
+
+/* ================= 我的豆包 ================= */
+function showDbRebind() {
+  $("dbBound").innerHTML = "";
+  $("dbBindArea").classList.remove("hidden");
+  const el = $("dbBindArea");
+  if (el && el.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+async function loadDoubao() {
+  try {
+    const d = await api("/me/channels");
+    const ch = (d.items || []).find((c) => c.type === "doubao-web");
+    if (!ch) {
+      $("dbBound").innerHTML = "";
+      $("dbBindArea").classList.remove("hidden");
+      return;
+    }
+    $("dbBindArea").classList.add("hidden");
+    const cfg = ch.config || {};
+    const statusChip = !ch.enabled ? `<span class="chip chip-off">已停用</span>`
+      : ch.healthy ? `<span class="chip chip-ok">正常</span>`
+      : `<span class="chip chip-bad">异常 ${ch.fail_count ? "×" + ch.fail_count : ""}</span>`;
+    const mapChips = Object.entries(ch.model_mapping || {}).map(([k, v]) => `<span class="tag-model">${esc(k)} → ${esc(v)}</span>`).join("") || '<span class="muted">无</span>';
+    const modelChips = (ch.models || []).map((m) => `<span class="tag-model">${esc(m)}</span>`).join("") || '<span class="muted">适配器默认</span>';
+    $("dbBound").innerHTML = `
+      <div class="card">
+        <div class="status-panel">
+          <div>
+            <h3>${esc(ch.name)} ${statusChip}</h3>
+            <div class="muted">归属你的豆包网页账号 · 只有你的令牌能路由到它 · 支持深度思考</div>
+          </div>
+          <div class="actions">
+            <button class="btn btn-sm" id="dbTestBtn" onclick="testMyChannel(${ch.id}, 'dbTestBtn', loadDoubao)">测试连接</button>
+            <button class="btn btn-sm btn-primary" onclick="showDbRebind()">更新 Cookie</button>
+          </div>
+        </div>
+        <dl class="kv">
+          <dt>对外模型</dt><dd>${mapChips}</dd>
+          <dt>账号模型</dt><dd>${modelChips}</dd>
+          <dt>登录 Cookie</dt><dd class="mono">${esc(cfg.cookie || "—")}</dd>
+          ${ch.last_error ? `<dt>最近错误</dt><dd class="err-text">${esc(ch.last_error)}</dd>` : ""}
+        </dl>
+      </div>`;
+  } catch (e) { $("dbBound").innerHTML = `<div class="card"><div class="empty"><div class="empty-title">加载失败</div><div class="empty-desc">${esc(e.message)}</div><button class="btn" onclick="loadDoubao()">重试</button></div></div>`; }
+}
+$("dbCookieForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const cookie = $("dbCookie").value.trim();
+  const ms_token = $("dbMsToken").value.trim();
+  if (!cookie) return toast("请粘贴豆包网页版 Cookie");
+  const btn = $("dbBindBtn"); btn.disabled = true; const old = btn.textContent; btn.textContent = "绑定中…";
+  try {
+    const r = await api("/me/doubao/bind", { method: "POST", body: JSON.stringify({ cookie, ms_token }) });
+    if (r.ok) { toast("已绑定豆包网页账号", 3200); $("dbCookieForm").reset(); await loadDoubao(); }
   } catch (err) { toast("绑定失败: " + err.message, 5000); }
   finally { btn.disabled = false; btn.textContent = old; }
 });

@@ -1,5 +1,18 @@
 # 变更日志
 
+## v0.9.0
+
+新增「豆包网页版」渠道（`doubao-web`）：把豆包网页账号变成网关里的一路 API，控制台「我的豆包」粘贴 Cookie 即可绑定：
+
+- 新增适配器 `revgate_adapters.doubao_web.DoubaoWebAdapter`（`type=doubao-web`）：纯 httpx 直连 `POST https://www.doubao.com/samantha/chat/completion`（明文 JSON 请求体 + SSE 响应），查询参数补齐网页端固定指纹（`aid/device_id/web_id/tea_uuid/version_code/pc_version/samantha_web/fp/web_tab_id` 等；`msToken` 有才带），带 `x-tt-passport-csrf-token` 与浏览器 UA；
+- 解析 samantha SSE：`2001` 正文块按 `content_type` 分流（`10000/2001/1` 正文、`2008` 思考+正文、`10040` 思考块、`2002` 推荐追问忽略、`reply_id=0` 用户回显跳过），`2003` 结束、`2005` 报错、`gateway-error` 网关错误；兼容 `event_data`/`message` 为 JSON 字符串；
+- 模型：`doubao-web`（快速）与 `doubao-web-think`（深度思考，`use_deep_think=true`），也可在请求 `extra` 里传 `deep_think` 覆盖；对外另给 `doubao` / `doubao-think` 两个默认映射别名；多轮走 `flatten_messages` 拼历史；
+- 错误翻译成可操作中文：`710012001`/登录过期/gateway-error → 提示到控制台重新粘贴 Cookie；`710022004` → 提示触发风控/验证码降低频率；HTTP 401/403 与空流同样给可读提示；
+- 能力标注：不支持原生 function calling（`function_call_supported=False`），带 tools 的请求由网关做提示词模拟（`emulated_function_call=True`）；
+- 新增控制台「我的豆包」页：粘贴整段 Cookie（或只贴 `sessionid` 值）+ 可选 `msToken` 绑定，展示渠道状态/模型映射/最近错误，支持测试连接与更新 Cookie；对应接口 `POST /api/me/doubao/bind`；`_public_channel` 脱敏字段新增 `cookie`；
+- `test()` 默认只做 Cookie 格式体检（避免看门狗每 30 分钟往用户账号里发消息），配置 `test_prompt` 时才真发一条探活；
+- 新增 `tests/test_v09_doubao_web.py`（Cookie 解析、请求参数/请求头、SSE 正文/思考/忽略/错误、非 SSE 鉴权错误与风控翻译、MockTransport 整轮对话、绑定接口与脱敏）；docs / README / config.example.yaml 同步，版本号升 0.9.0。
+
 ## v0.8.12
 
 **修 WorkBuddy 渠道 `HTTP 400 Illegal API invocation from an unapproved channel`（code 11128）**：WorkBuddy 网关会把「别的 Agent 的开场白」当成代理指纹直接拦截，DSH 的系统提示词里带 `You are an AI agent powered by DeepSeek Harness.` 就被判为未授权渠道，之前只在 CLI 里做规避、适配器没做，所以 DSH 走 WorkBuddy 必挂。现已照官方 CLI 的规避策略补齐：
