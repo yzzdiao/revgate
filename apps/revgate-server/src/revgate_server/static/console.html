@@ -301,8 +301,8 @@
               </div>
               <label for="dsMfaCode">短信验证码（DeepSeek 发到你手机的 6 位数字）</label>
               <div style="display:flex;gap:8px;align-items:center">
-                <input id="dsMfaCode" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="请输入验证码" style="flex:1" />
-                <button class="btn btn-sm" type="button" id="dsMfaResend" onclick="resendMfa()">重新发送</button>
+                <input id="dsMfaCode" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="请输入 6 位验证码" style="flex:1;min-width:0" />
+                <button class="btn btn-sm" type="button" id="dsMfaResend" onclick="resendMfa()" style="flex:none;width:auto;margin-top:0">重新发送</button>
               </div>
               <div class="hint" id="dsMfaHint" style="margin-top:6px"></div>
             </div>
