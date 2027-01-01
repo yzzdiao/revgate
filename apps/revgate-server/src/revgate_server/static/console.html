@@ -226,7 +226,7 @@
   .bars { display: flex; align-items: flex-end; gap: 10px; height: 132px; padding-top: 8px; }
   .bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; height: 100%; justify-content: flex-end; min-width: 0; }
   .bar { width: 100%; max-width: 34px; background: var(--accent); border-radius: 5px 5px 2px 2px; min-height: 2px; opacity: .88; }
-  .bar-date { font-size: 11px; color: var(--text-3); white-space: nowrap; }
+  .bar-date { font-size: 12px; color: var(--text-3); white-space: nowrap; }
   .snippet {
     background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-sm);
     padding: 14px 16px; font-family: var(--mono); font-size: 12.5px; line-height: 1.65;
@@ -391,6 +391,405 @@
   }
 
 </style>
+
+<style>
+  /* ============================================================
+     Liquid Glass 视觉层（设计总师 2027-01 更新）
+     彩色光晕衬底 + 浮动毛玻璃功能层（侧栏 / 顶栏 / 登录卡 / 弹层）
+     内容卡片保持实色；单一朱橙强调色；圆角 12 / 18 / 24
+     ============================================================ */
+  :root {
+    --bg: #F3EEE6;
+    --bg-deep: #ECE4D8;
+    --surface: #FFFDF9;
+    --surface-2: #F8F4EC;
+    --surface-3: #F1EBE0;
+    --line: #E6DDD0;
+    --line-soft: #EFE8DC;
+    --line-strong: #D4C8B7;
+    --text: #211C16;
+    --text-2: #574F44;
+    --text-3: #7C7468;
+    --accent: #C8431D;
+    --accent-hover: #A83616;
+    --accent-soft: #FBE8DF;
+    --accent-line: #F0C7B5;
+    --ok: #1B7355;
+    --ok-soft: #E5F3EC;
+    --bad: #B3261E;
+    --bad-soft: #FBE8E6;
+    --warn: #8A5307;
+    --warn-soft: #FBF0DC;
+    --r-sm: 12px;
+    --r-md: 18px;
+    --r-lg: 24px;
+    --shadow-1: 0 1px 2px rgba(64, 44, 24, .04), 0 18px 40px -30px rgba(64, 44, 24, .28);
+    --shadow-2: 0 24px 60px -28px rgba(64, 44, 24, .36);
+  }
+  html, body { min-height: 100%; }
+  body {
+    position: relative;
+    background-color: #F3EEE6;
+    background-image:
+      radial-gradient(1200px 820px at 8% -6%, #F8D9C6 0%, transparent 58%),
+      radial-gradient(1000px 760px at 102% 0%, #FCE7C8 0%, transparent 60%),
+      radial-gradient(1000px 800px at 92% 104%, #D7EBE3 0%, transparent 58%),
+      radial-gradient(900px 720px at -4% 100%, #F3E4D8 0%, transparent 58%),
+      linear-gradient(160deg, #F5F0E8 0%, #F1EBE1 100%);
+    background-attachment: fixed;
+  }
+  /* 彩色光晕衬底：只做背景层，不参与交互，让毛玻璃真正透出颜色 */
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(46% 44% at 10% 12%, rgba(240, 130, 82, 0.48), transparent 68%),
+      radial-gradient(42% 40% at 90% 8%, rgba(255, 184, 104, 0.55), transparent 68%),
+      radial-gradient(44% 44% at 88% 90%, rgba(86, 166, 140, 0.42), transparent 68%),
+      radial-gradient(40% 42% at 8% 92%, rgba(232, 177, 150, 0.42), transparent 68%);
+    filter: blur(18px) saturate(1.1);
+    animation: ambientBreathe 20s ease-in-out infinite alternate;
+  }
+  @keyframes ambientBreathe {
+    from { transform: scale(1) translate3d(0, 0, 0); opacity: .92; }
+    to { transform: scale(1.06) translate3d(0, -1.2%, 0); opacity: 1; }
+  }
+  #authView, #appView { position: relative; z-index: 1; }
+
+  /* ---------- 通用控件：圆角 12/18/24 + 朱橙单强调色 ---------- */
+  .btn {
+    border-radius: 12px;
+    border-color: var(--line-strong);
+    background: rgba(255, 253, 249, .9);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .8);
+  }
+  .btn:hover { background: var(--surface-2); }
+  .btn-primary {
+    background: linear-gradient(135deg, #D2552C 0%, #C8431D 55%, #B93A17 100%);
+    border-color: rgba(160, 50, 20, .35);
+    color: #fff;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .22), 0 8px 18px -12px rgba(200, 67, 29, .65);
+  }
+  .btn-primary:hover {
+    background: linear-gradient(135deg, #C8431D 0%, #B93A17 55%, #A83616 100%);
+    border-color: rgba(160, 50, 20, .45);
+  }
+  .btn-sm { border-radius: 10px; }
+  .btn-ghost { background: transparent; box-shadow: none; }
+  .btn-danger { background: rgba(255, 253, 249, .9); }
+
+  .input, input[type=text], input[type=password], input[type=email], input[type=number], select, textarea {
+    border-radius: 12px;
+    border-color: var(--line-strong);
+    background: var(--surface);
+  }
+  input:focus, select:focus, textarea:focus { box-shadow: 0 0 0 3px rgba(200, 67, 29, .14); }
+
+  .card {
+    border-radius: 20px;
+    background: var(--surface);
+    border-color: var(--line);
+    box-shadow: var(--shadow-1);
+  }
+  .card-title { font-size: 15px; }
+  .section-head h2 { letter-spacing: -.015em; }
+
+  .chip { height: 24px; letter-spacing: .01em; }
+  .chip-plain { background: rgba(248, 244, 236, .9); }
+  .tag-model { border-radius: 8px; background: var(--surface-2); }
+
+  /* 内容卡片内的表头：柔和底色胶囊 */
+  .card table thead tr { background: var(--surface-2); }
+  .card thead th { background: var(--surface-2); }
+  .card thead th:first-child { border-radius: 10px 0 0 10px; }
+  .card thead th:last-child { border-radius: 0 10px 10px 0; }
+  .table-wrap { scrollbar-width: thin; scrollbar-color: rgba(160, 146, 128, .45) transparent; }
+  .cell-err { word-break: break-word; }
+  .bar { background: linear-gradient(180deg, #E36A3C 0%, #C8431D 100%); opacity: 1; }
+  .bar-date { font-size: 12px; }
+  .snippet {
+    border-radius: 14px;
+    background: #F7F2E9;
+    border-color: var(--line);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .75);
+  }
+
+  /* ---------- 玻璃材质（只上功能层） ---------- */
+  .glass-bar {
+    background: rgba(255, 252, 246, .62);
+    -webkit-backdrop-filter: blur(24px) saturate(1.75);
+    backdrop-filter: blur(24px) saturate(1.75);
+    border: 1px solid rgba(255, 255, 255, .72);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .92), 0 14px 36px -20px rgba(74, 46, 24, .28);
+  }
+  .glass-sidebar {
+    background: linear-gradient(180deg, rgba(255, 253, 249, .72) 0%, rgba(255, 252, 246, .52) 100%);
+    -webkit-backdrop-filter: blur(28px) saturate(1.8);
+    backdrop-filter: blur(28px) saturate(1.8);
+    border: 1px solid rgba(255, 255, 255, .72);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .95),
+      inset 0 0 0 1px rgba(255, 255, 255, .25),
+      0 24px 56px -26px rgba(74, 46, 24, .34);
+  }
+  .glass-pop {
+    background: rgba(255, 252, 247, .82);
+    -webkit-backdrop-filter: blur(30px) saturate(1.85);
+    backdrop-filter: blur(30px) saturate(1.85);
+    border: 1px solid rgba(255, 255, 255, .78);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .95),
+      0 26px 64px -24px rgba(60, 36, 18, .42);
+  }
+
+  /* ---------- 登录页：彩色光晕 + 毛玻璃主卡 ---------- */
+  #authView {
+    background: transparent;
+    padding: max(24px, env(safe-area-inset-top)) 18px max(24px, env(safe-area-inset-bottom));
+  }
+  .auth-card {
+    max-width: 432px;
+    border-radius: 28px;
+    padding: 36px 34px 30px;
+    background: linear-gradient(160deg, rgba(255, 253, 249, .74) 0%, rgba(255, 250, 243, .55) 100%);
+    -webkit-backdrop-filter: blur(30px) saturate(1.85);
+    backdrop-filter: blur(30px) saturate(1.85);
+    border: 1px solid rgba(255, 255, 255, .75);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .95),
+      inset 0 0 0 1px rgba(255, 255, 255, .22),
+      0 34px 80px -34px rgba(74, 44, 22, .45);
+  }
+  .auth-card h1 { font-size: 28px; margin-top: 22px; }
+  .auth-card .sub { color: var(--text-2); }
+  .auth-card input {
+    background: rgba(255, 255, 255, .66);
+    border-color: rgba(255, 255, 255, .86);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .85);
+  }
+  .auth-card input:hover { background: rgba(255, 255, 255, .8); }
+  .auth-card input:focus {
+    background: rgba(255, 255, 255, .92);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(200, 67, 29, .16);
+  }
+  .auth-card .seg {
+    background: rgba(255, 255, 255, .42);
+    border: 1px solid rgba(255, 255, 255, .78);
+    box-shadow: inset 0 1px 2px rgba(60, 40, 20, .06);
+  }
+  .seg button.active {
+    background: rgba(255, 253, 249, .94);
+    border-color: rgba(255, 255, 255, .9);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .98), 0 6px 14px -10px rgba(74, 46, 24, .35);
+  }
+  .brand-mark {
+    background: linear-gradient(140deg, #E36A3C 0%, #C8431D 45%, #9E3112 100%);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .45), 0 8px 18px -8px rgba(200, 67, 29, .65);
+  }
+
+  /* ---------- 应用外壳：浮动玻璃侧栏 + 吸顶玻璃顶栏 ---------- */
+  #appView {
+    grid-template-columns: 256px minmax(0, 1fr);
+    gap: 14px;
+    padding: 14px 0 0 14px;
+    align-items: start;
+  }
+  .side {
+    top: 14px;
+    height: calc(100dvh - 28px);
+    padding: 18px 12px;
+    border-radius: 24px;
+    background: linear-gradient(180deg, rgba(255, 253, 249, .72) 0%, rgba(255, 252, 246, .52) 100%);
+    -webkit-backdrop-filter: blur(28px) saturate(1.8);
+    backdrop-filter: blur(28px) saturate(1.8);
+    border: 1px solid rgba(255, 255, 255, .72);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .95),
+      inset 0 0 0 1px rgba(255, 255, 255, .25),
+      0 24px 56px -26px rgba(74, 46, 24, .34);
+  }
+  .side-head { padding: 2px 8px 16px; }
+  .nav-label { letter-spacing: .05em; color: var(--text-3); }
+  .nav-item {
+    height: 42px;
+    border: 1px solid transparent;
+    border-radius: 12px;
+    transition: background .16s ease, color .16s ease, box-shadow .16s ease;
+  }
+  .nav-item:hover { background: rgba(255, 255, 255, .5); color: var(--text); }
+  .nav-item.active {
+    background: rgba(255, 255, 255, .78);
+    border-color: rgba(255, 255, 255, .9);
+    color: var(--accent);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .98),
+      0 8px 20px -12px rgba(194, 65, 12, .5);
+  }
+  .nav-item.active::before { display: none; }
+  .side-foot { border-top: 1px solid rgba(255, 255, 255, .68); }
+  .avatar {
+    background: linear-gradient(140deg, #E36A3C 0%, #C8431D 100%);
+    color: #fff;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .35), 0 6px 14px -8px rgba(200, 67, 29, .6);
+  }
+
+  .main {
+    max-width: 1280px;
+    padding: 0 28px 72px 8px;
+    margin: 0 auto;
+  }
+  .topbar {
+    position: sticky;
+    top: 14px;
+    z-index: 45;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    height: 54px;
+    margin-bottom: 22px;
+    padding: 0 12px 0 18px;
+    border-radius: 20px;
+  }
+  .topbar-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .topbar-crumb { font-size: 12.5px; color: var(--text-3); white-space: nowrap; }
+  .topbar-sep { color: var(--line-strong); }
+  .topbar-title { font-size: 14px; font-weight: 650; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .topbar-right { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .topbar-name { font-size: 13px; font-weight: 600; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
+  .topbar-avatar {
+    width: 32px; height: 32px; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: linear-gradient(140deg, #E36A3C 0%, #C8431D 100%);
+    color: #fff; font-size: 13px; font-weight: 700; flex: none;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .35), 0 6px 14px -8px rgba(200, 67, 29, .6);
+  }
+
+  /* 内容组件细节 */
+  .kpi { border-radius: 18px; background: var(--surface); border-color: var(--line); box-shadow: var(--shadow-1); }
+  .method, .form-panel { border-radius: 20px; background: var(--surface); border-color: var(--line); box-shadow: var(--shadow-1); }
+  .method.recommended { border-color: var(--accent-line); }
+  .notice { border-radius: 14px; }
+  .key-banner { border-radius: 16px; }
+  .status-panel h3, .method h3 { letter-spacing: -.005em; }
+
+  /* 浮层：Toast / 弹窗 / 遮罩统一玻璃语言 */
+  #toast {
+    border-radius: 14px;
+    background: rgba(33, 28, 22, .88);
+    -webkit-backdrop-filter: blur(18px) saturate(1.4);
+    backdrop-filter: blur(18px) saturate(1.4);
+    border: 1px solid rgba(255, 255, 255, .16);
+    box-shadow: 0 18px 44px -18px rgba(30, 20, 10, .55);
+  }
+  .modal-mask {
+    background: rgba(42, 31, 22, .32);
+    -webkit-backdrop-filter: blur(5px);
+    backdrop-filter: blur(5px);
+  }
+  .modal {
+    border-radius: 24px;
+    background: rgba(255, 252, 247, .86);
+    -webkit-backdrop-filter: blur(30px) saturate(1.85);
+    backdrop-filter: blur(30px) saturate(1.85);
+    border: 1px solid rgba(255, 255, 255, .78);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .95),
+      0 26px 64px -24px rgba(60, 36, 18, .42);
+  }
+  .modal p { color: var(--text-2); }
+
+  /* ---------- 内容表格操作列：给按钮留足一行宽度，避免被挤成两行 ---------- */
+  @media (min-width: 921px) {
+    .tag-model { white-space: nowrap; word-break: normal; }
+    #page-channels th, #page-channels td { padding-left: 9px; padding-right: 9px; }
+    #page-keys table, #page-logs table { min-width: 960px; }
+    #page-users table { min-width: 840px; }
+    #page-security table { min-width: 720px; }
+    .cell-err { min-width: 150px; }
+    #page-channels thead th:last-child, #page-channels tbody td:last-child { min-width: 262px; }
+    #page-users thead th:last-child, #page-users tbody td:last-child { min-width: 228px; }
+    #page-keys thead th:last-child, #page-keys tbody td:last-child { min-width: 228px; }
+  }
+
+  /* 渠道表格在 921–1399 宽度收起次要列，把类型/归属/并发并入名称单元格，避免按钮被挤到裁切 */
+  .ch-mid, .key-meta { display: none; }
+  @media (min-width: 921px) and (max-width: 1399px) {
+    #page-channels th:nth-child(2), #page-channels td:nth-child(2),
+    #page-channels th:nth-child(3), #page-channels td:nth-child(3),
+    #page-channels th:nth-child(5), #page-channels td:nth-child(5) { display: none; }
+    #page-channels .ch-mid { display: block; }
+    #page-channels .ch-sub { display: none; }
+    .key-col-owner, .key-col-preview, .key-col-rpm { display: none; }
+    .key-meta { display: block; }
+  }
+
+  /* ---------- 移动端：浮动玻璃顶栏 / 抽屉 / 玻璃底部弹层 ---------- */
+  @media (max-width: 920px) {
+    #appView { display: block; padding: 0; }
+    .topbar { display: none; }
+    .m-head {
+      position: sticky;
+      top: max(8px, env(safe-area-inset-top));
+      z-index: 55;
+      display: flex;
+      align-items: center;
+      margin: max(8px, env(safe-area-inset-top)) 12px 0;
+      min-height: 52px;
+      padding: 0 4px;
+      border-radius: 18px;
+      background: rgba(255, 252, 246, .68);
+      -webkit-backdrop-filter: blur(24px) saturate(1.75);
+      backdrop-filter: blur(24px) saturate(1.75);
+      border: 1px solid rgba(255, 255, 255, .72);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, .92), 0 14px 36px -20px rgba(74, 46, 24, .28);
+    }
+    .m-head-inner { height: 52px; }
+    .m-menu { border-radius: 12px; }
+    .m-menu:active { background: rgba(255, 255, 255, .55); }
+    .drawer-mask {
+      background: rgba(42, 31, 22, .32);
+      -webkit-backdrop-filter: blur(5px);
+      backdrop-filter: blur(5px);
+    }
+    .side {
+      top: 10px; left: 10px; bottom: 10px;
+      height: auto; max-height: none;
+      width: min(84vw, 320px);
+      border-radius: 24px;
+      border: 1px solid rgba(255, 255, 255, .72);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, .95),
+        inset 0 0 0 1px rgba(255, 255, 255, .25),
+        0 26px 64px -24px rgba(60, 36, 18, .42);
+      transform: translateX(-115%);
+    }
+    .side.open { transform: translateX(0); }
+    .side-foot { border-top: 1px solid rgba(255, 255, 255, .68); }
+    .nav-item { height: 48px; border-radius: 14px; }
+    .nav-item.active { border-color: rgba(255, 255, 255, .9); }
+    .main { padding: 14px 16px calc(56px + env(safe-area-inset-bottom)); max-width: none; }
+    .card { border-radius: 20px; }
+    .kpi { border-radius: 16px; }
+    .method, .form-panel { border-radius: 20px; }
+    .modal-mask { align-items: flex-end; padding: 0; }
+    .modal {
+      border-radius: 24px 24px 0 0;
+      border-left: 0; border-right: 0; border-bottom: 0;
+      padding: 22px 18px calc(20px + env(safe-area-inset-bottom));
+      background: rgba(255, 252, 247, .9);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, .95), 0 -18px 52px -22px rgba(60, 36, 18, .35);
+    }
+    .card tbody tr { border-radius: 16px; background: var(--surface); }
+    .snippet { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .auth-card { padding: 28px 22px 24px; border-radius: 24px; }
+    .auth-card h1 { font-size: 25px; }
+  }
+</style>
 </head>
 <body>
 
@@ -473,6 +872,17 @@
   </aside>
 
   <main class="main" id="mainContent">
+    <header class="topbar glass-bar" aria-label="当前页面">
+      <div class="topbar-left">
+        <span class="topbar-crumb">RevGate 控制台</span>
+        <span class="topbar-sep" aria-hidden="true">/</span>
+        <span class="topbar-title" id="deskTitle">概览</span>
+      </div>
+      <div class="topbar-right">
+        <span class="topbar-name" id="deskName">—</span>
+        <span class="topbar-avatar" id="deskAvatar" aria-hidden="true">?</span>
+      </div>
+    </header>
     <!-- 概览 -->
     <section id="page-overview">
       <div class="section-head">
@@ -654,7 +1064,7 @@
       </div>
       <div class="card">
         <div class="table-wrap"><table>
-          <thead><tr><th>名称</th><th id="keyOwnerTh" class="hidden">归属</th><th>Key</th><th>已用 / 配额</th><th>限速</th><th>调用次数</th><th>最近使用</th><th>状态</th><th>操作</th></tr></thead>
+          <thead><tr><th>名称</th><th id="keyOwnerTh" class="hidden key-col-owner">归属</th><th class="key-col-preview">Key</th><th>已用 / 配额</th><th class="key-col-rpm">限速</th><th>调用次数</th><th>最近使用</th><th>状态</th><th class="key-col-actions">操作</th></tr></thead>
           <tbody id="keyBody"><tr><td colspan="9"><div class="skeleton"></div></td></tr></tbody>
         </table></div>
       </div>
@@ -888,6 +1298,8 @@ async function enterApp() {
   $("whoName").textContent = ME.username;
   $("whoRole").textContent = ME.role === "admin" ? "管理员" : "普通用户";
   $("whoAvatar").textContent = (ME.username || "?").slice(0, 1).toUpperCase();
+  if ($("deskName")) $("deskName").textContent = ME.username;
+  if ($("deskAvatar")) $("deskAvatar").textContent = (ME.username || "?").slice(0, 1).toUpperCase();
   const isAdmin = !!(ME && ME.role === "admin");
   document.querySelectorAll(".admin-only").forEach((el) => el.classList.toggle("hidden", !isAdmin));
   $("greeting").textContent = `${greetingWord()}，${ME.username}`;
@@ -949,6 +1361,7 @@ function switchPage(page) {
   });
   const title = PAGE_TITLES[page] || "RevGate";
   if ($("mHeadTitle")) $("mHeadTitle").textContent = title;
+  if ($("deskTitle")) $("deskTitle").textContent = title;
   document.title = title + " · RevGate";
   closeDrawer();
   window.scrollTo({ top: 0, behavior: "instant" in window ? "instant" : "auto" });
@@ -1601,15 +2014,15 @@ async function loadKeys() {
       return;
     }
     $("keyBody").innerHTML = rows.map((k) => `<tr>
-      <td>${esc(k.name || "未命名")}</td>
-      ${isAdmin ? `<td>${esc(k.owner || "系统")}</td>` : ""}
-      <td class="mono">${esc(k.key_preview)}</td>
+      <td><div style="font-weight:600">${esc(k.name || "未命名")}</div><div class="key-meta muted" style="font-size:12px">${esc(k.owner || "系统")} · ${esc(k.key_preview)} · 限速 ${k.rpm_limit ? k.rpm_limit + " 次/分" : "不限"}</div></td>
+      ${isAdmin ? `<td class="key-col-owner">${esc(k.owner || "系统")}</td>` : ""}
+      <td class="mono key-col-preview">${esc(k.key_preview)}</td>
       <td>${fmtNum(k.used_tokens)} / ${k.quota_tokens ? fmtNum(k.quota_tokens) : "不限"}</td>
-      <td>${k.rpm_limit ? k.rpm_limit + " 次/分" : "不限"}</td>
+      <td class="key-col-rpm">${k.rpm_limit ? k.rpm_limit + " 次/分" : "不限"}</td>
       <td>${fmtNum(k.request_count)}</td>
       <td>${fmtTime(k.last_used_at)}</td>
       <td>${k.enabled ? '<span class="chip chip-ok">启用中</span>' : '<span class="chip chip-off">已停用</span>'}</td>
-      <td><div class="actions">
+      <td class="key-col-actions"><div class="actions">
         ${k.key ? `<button class="btn btn-sm btn-primary" onclick="copyKeyById(${k.id})">复制令牌</button>` : `<button class="btn btn-sm" onclick="rotateKey(${k.id}, '${esc(k.name).replace(/'/g, "\\'")}')">重置令牌</button>`}
         <button class="btn btn-sm" onclick="toggleKey(${k.id}, ${!k.enabled})">${k.enabled ? "停用" : "启用"}</button>
         <button class="btn btn-sm btn-danger" onclick="delKey(${k.id}, '${esc(k.name).replace(/'/g, "\\'")}')">删除</button>
@@ -1714,7 +2127,7 @@ async function loadChannels() {
       const models = (c.models || []).map((m) => `<span class="tag-model">${esc(m)}</span>`).join("") || '<span class="muted">适配器默认</span>';
       const owner = c.owner_user_id ? `用户 #${c.owner_user_id}` : "系统共享";
       return `<tr>
-        <td><div style="font-weight:600">${esc(c.name)}</div><div class="muted" style="font-size:12px">#${c.id} · 优先级 ${c.priority} / 权重 ${c.weight}</div></td>
+        <td><div style="font-weight:600">${esc(c.name)}</div><div class="muted ch-sub" style="font-size:12px">#${c.id} · 优先级 ${c.priority} / 权重 ${c.weight}</div><div class="muted ch-mid" style="font-size:12px">${esc(c.type)} · ${esc(owner)} · 并发 ${c.max_concurrency ? c.max_concurrency : "不限"}</div></td>
         <td class="mono">${esc(c.type)}</td>
         <td>${esc(owner)}</td>
         <td style="max-width:260px">${models}</td>

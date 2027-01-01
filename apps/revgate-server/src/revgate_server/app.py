@@ -80,7 +80,7 @@ def create_app(
                     pass
             await db.dispose()
 
-    app = FastAPI(title="RevGate", version="0.9.4", lifespan=lifespan)
+    app = FastAPI(title="RevGate", version="0.9.5", lifespan=lifespan)
     app.state.config = cfg
     app.state.db = db
     app.state.service = service
